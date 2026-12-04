@@ -19,10 +19,17 @@ from scipy.spatial import cKDTree
 from skimage.transform import estimate_transform, warp
 from PIL import Image, ImageDraw
 
-ROOT = Path(__file__).resolve().parent
-COURSE = Path('/Users/GopiSBU/Courses/CSE 527 - Intro to Computer Vision/Course Project')
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT / 'src'))
 
-LIP_CONTACT_PAIRS = ((61, 67), (62, 66), (63, 65))
+from smirk_gnm.env import git_metadata, resolve_project_paths
+from smirk_gnm.geometry import (
+    compute_vertex_normals,
+    contact_targets as apply_lip_contact,
+    error_stats as stats,
+    similarity,
+    so3_exp,
+)
 
 
 def array(t):
@@ -35,70 +42,6 @@ def tensor(a):
 
 def write_json(path, obj):
     path.write_text(json.dumps(obj, indent=2) + '\n')
-
-
-def similarity(x, y, scaling=True):
-    x, y = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
-    xc, yc = x - x.mean(0), y - y.mean(0)
-    u, d, vt = np.linalg.svd(xc.T @ yc)
-    fix = np.eye(3)
-    fix[2, 2] = np.sign(np.linalg.det(vt.T @ u.T))
-    r = vt.T @ fix @ u.T
-    s = float(np.sum(d * np.diag(fix)) / np.sum(xc * xc)) if scaling else 1.0
-    return s, r, y.mean(0) - s * x.mean(0) @ r.T
-
-
-def stats(x):
-    d = np.linalg.norm(x, axis=-1)
-    return {
-        'mean': float(d.mean()),
-        'rms': float(np.sqrt(np.mean(d * d))),
-        'p95': float(np.quantile(d, 0.95)),
-        'max': float(d.max()),
-    }
-
-
-def apply_lip_contact(landmarks):
-    """Clamp negative canonical-Y inner-lip gaps to pair midpoint (from lip_contact.py)."""
-    target = np.array(landmarks, copy=True)
-    changed = []
-    for upper, lower in LIP_CONTACT_PAIRS:
-        gap = float(target[upper, 1] - target[lower, 1])
-        if gap < 0.0:
-            mid = 0.5 * (target[upper, 1] + target[lower, 1])
-            target[upper, 1] = mid
-            target[lower, 1] = mid
-            changed.append({'upper': upper, 'lower': lower, 'original_signed_gap': gap})
-    return target, changed
-
-
-def compute_vertex_normals(verts, faces):
-    """Differentiable area-weighted unit vertex normals for (V, 3) vertices and (F, 3) faces."""
-    v0 = verts[faces[:, 0]]
-    v1 = verts[faces[:, 1]]
-    v2 = verts[faces[:, 2]]
-    face_normals = torch.linalg.cross(v1 - v0, v2 - v0, dim=-1)
-    vn = torch.zeros_like(verts)
-    vn.index_add_(0, faces[:, 0], face_normals)
-    vn.index_add_(0, faces[:, 1], face_normals)
-    vn.index_add_(0, faces[:, 2], face_normals)
-    return vn / vn.norm(dim=-1, keepdim=True).clamp_min(1e-8)
-
-
-def so3_exp(w):
-    """Differentiable Rodrigues formula mapping axis-angle vector (3,) to (3, 3) rotation matrix."""
-    theta2 = (w * w).sum()
-    theta = torch.sqrt(theta2 + 1e-12)
-    small = theta2 < 1e-6
-    A = torch.where(small, 1.0 - theta2 / 6.0, torch.sin(theta) / theta)
-    B = torch.where(small, 0.5 - theta2 / 24.0, (1.0 - torch.cos(theta)) / (theta2 + 1e-12))
-    zero = w.new_zeros(())
-    K = torch.stack([
-        torch.stack([zero, -w[2], w[1]]),
-        torch.stack([w[2], zero, -w[0]]),
-        torch.stack([-w[1], w[0], zero]),
-    ])
-    return torch.eye(3, dtype=w.dtype, device=w.device) + A * K + B * (K @ K)
 
 
 def load_params(path):
@@ -894,13 +837,14 @@ def translator_test(
 
 
 def main():
+    defaults = resolve_project_paths()
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--smirk', type=Path, default=COURSE / 'smirk')
-    p.add_argument('--gnm-repo', type=Path, default=COURSE / 'gnm')
-    p.add_argument('--gnm-model', type=Path, default=Path.home() / '.cache/gnm/models/v3_0/gnm_head.npz')
+    p.add_argument('--smirk', type=Path, default=defaults['smirk_repo'])
+    p.add_argument('--gnm-repo', type=Path, default=defaults['gnm_repo'])
+    p.add_argument('--gnm-model', type=Path, default=defaults['gnm_model'])
     p.add_argument('--images', nargs='+', type=Path)
     p.add_argument('--params', type=Path)
-    p.add_argument('--out', type=Path, default=ROOT / 'outputs/pipeline_v2')
+    p.add_argument('--out', type=Path, default=REPO_ROOT / 'outputs/phase1_fit')
     p.add_argument('--identity-steps', type=int, default=300)
     p.add_argument('--expression-steps', type=int, default=350)
     p.add_argument('--head-dims', type=int, default=170)
@@ -1023,7 +967,8 @@ def main():
             summary.append({'sample': name, 'status': 'failed', 'error': str(exc)})
             print(traceback.format_exc(), flush=True)
         write_json(args.out / 'summary.json', {
-            'version': 'fit_pipeline_v2',
+            'version': 'fit_single',
+            'git': git_metadata(REPO_ROOT),
             'samples': summary,
             'checkpoint': str(checkpoint_path),
             'checkpoint_sha256': hashlib.sha256(checkpoint_path.read_bytes()).hexdigest(),

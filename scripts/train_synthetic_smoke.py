@@ -18,10 +18,10 @@ def main():
     a = p.parse_args()
     assert torch.cuda.is_available(), 'CUDA required; no CPU fallback'
     assert a.steps > 0
-    sys.path[:0] = [a.gnm_repo, a.smirk_repo]
+    sys.path[:0] = [a.gnm_repo, a.smirk_repo, str(Path(__file__).resolve().parents[1] / 'src')]
     from gnm.shape import gnm_pytorch
-    from gnm_renderer import GNMRenderer
-    from gnm_encoder import GNMEncoder
+    from smirk_gnm.gnm_renderer import GNMRenderer
+    from smirk_gnm.gnm_encoder import GNMEncoder
     torch.manual_seed(123)
     device = torch.device('cuda')
     model = gnm_pytorch.GNM.from_custom_file(a.model).to(device).eval()
