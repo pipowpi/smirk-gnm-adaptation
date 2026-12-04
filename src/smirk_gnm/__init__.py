@@ -6,6 +6,8 @@ Submodules:
     - ``smirk_gnm.geometry``: Pure PyTorch/NumPy mesh and alignment utilities.
     - ``smirk_gnm.gnm_encoder``: MobileNetV3-based GNM parameter encoder.
     - ``smirk_gnm.gnm_renderer``: Standalone GNM ``hockey_mask`` adapter for SMIRK's renderer.
+    - ``smirk_gnm.losses``: Differentiable losses for two-stage ``GNMEncoder`` training.
+    - ``smirk_gnm.dataset``: Preprocessed face-crop dataset and standalone GNM masking helper.
 """
 from .env import git_metadata, load_env_file, resolve_project_paths
 

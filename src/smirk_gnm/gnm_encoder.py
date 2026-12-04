@@ -1,7 +1,7 @@
 """GNM parameter encoder built on SMIRK-compatible MobileNetV3 image backbones."""
 from __future__ import annotations
 
-from typing import Dict
+from typing import Dict, List
 
 import timm
 import torch
@@ -15,6 +15,8 @@ POSE_OUTPUT_DIM = 6
 HEAD_INIT_STD = 1e-4
 LOG_SCALE_BOUND = 2.0
 SMIRK_BRANCH_NAMES = ('pose_encoder', 'shape_encoder', 'expression_encoder')
+DEFAULT_HEAD_IDENTITY_DIMS = 170
+EXPRESSION_REGION_PREFIXES = ('left_eye_region_', 'right_eye_region_', 'lower_face_region_')
 
 
 class EncoderBranch(nn.Module):
@@ -41,28 +43,57 @@ class GNMEncoder(nn.Module):
     """Predicts GNM identity, expression, head-joint rotation, and orthographic camera.
 
     Uses the exact three MobileNetV3 backbones from SMIRK so pretrained weights
-    can be loaded directly via :meth:`load_smirk_backbones`.
+    can be loaded directly via :meth:`load_smirk_backbones`. By default, restricts
+    predictions to the active facial subspace (170 ``head_*`` identity dims and
+    350 eye/lower-face expression dims) and scatters them into full GNM vectors.
     """
 
-    def __init__(self, model: object, initial_camera: Tensor) -> None:
+    def __init__(
+        self,
+        model: object,
+        initial_camera: Tensor,
+        restrict_facial_dims: bool = True,
+        head_identity_dims: int = DEFAULT_HEAD_IDENTITY_DIMS,
+    ) -> None:
         """Initialize branches sized to ``model`` and anchor camera around ``initial_camera``.
 
         Args:
             model: Loaded PyTorch GNM instance exposing ``identity_dim``,
-                ``expression_dim``, ``num_joints``, and ``joint_names``.
+                ``expression_dim``, ``num_joints``, ``joint_names``,
+                ``identity_names``, and ``expression_names``.
             initial_camera: Orthographic camera ``[scale, tx, ty]`` of shape
                 ``(3,)`` or ``(1, 3)`` framing the neutral GNM face.
+            restrict_facial_dims: If ``True``, predict only facial ``head_*``
+                identity components and regional facial expression components,
+                zeroing neck/ear/internal-mouth components invisible in ``hockey_mask``.
+            head_identity_dims: Maximum number of leading ``head_*`` identity
+                components when ``restrict_facial_dims=True``.
         """
         super().__init__()
         self.identity_dim: int = model.identity_dim
         self.expression_dim: int = model.expression_dim
         self.num_joints: int = model.num_joints
         self.head_joint: int = list(model.joint_names).index('head')
+        self.restrict_facial_dims: bool = restrict_facial_dims
 
-        self.shape_encoder = EncoderBranch(SHAPE_BACKBONE, self.identity_dim)
-        self.expression_encoder = EncoderBranch(EXPRESSION_BACKBONE, self.expression_dim)
-        self.pose_encoder = EncoderBranch(POSE_BACKBONE, POSE_OUTPUT_DIM)
+        if restrict_facial_dims:
+            all_head = [idx for idx, name in enumerate(model.identity_names) if name.startswith('head_')]
+            identity_ids = all_head[:min(head_identity_dims, len(all_head))]
+            expression_ids = [
+                idx for idx, name in enumerate(model.expression_names)
+                if name.startswith(EXPRESSION_REGION_PREFIXES)
+            ]
+        else:
+            identity_ids = list(range(self.identity_dim))
+            expression_ids = list(range(self.expression_dim))
+
+        self.register_buffer('identity_indices', torch.tensor(identity_ids, dtype=torch.long))
+        self.register_buffer('expression_indices', torch.tensor(expression_ids, dtype=torch.long))
         self.register_buffer('initial_camera', initial_camera.detach().reshape(1, 3))
+
+        self.shape_encoder = EncoderBranch(SHAPE_BACKBONE, len(identity_ids))
+        self.expression_encoder = EncoderBranch(EXPRESSION_BACKBONE, len(expression_ids))
+        self.pose_encoder = EncoderBranch(POSE_BACKBONE, POSE_OUTPUT_DIM)
 
     def load_smirk_backbones(self, checkpoint: Dict[str, Tensor]) -> Dict[str, int]:
         """Load pretrained SMIRK MobileNetV3 weights into all three branches strictly.
@@ -87,6 +118,27 @@ class GNMEncoder(nn.Module):
             loaded_counts[branch_name] = len(weights)
         return loaded_counts
 
+    def set_backbones_trainable(self, trainable: bool) -> None:
+        """Freeze or unfreeze the MobileNetV3 feature extractors while keeping heads trainable."""
+        for branch_name in SMIRK_BRANCH_NAMES:
+            branch = getattr(self, branch_name)
+            branch.encoder.requires_grad_(trainable)
+            if not trainable:
+                branch.encoder.eval()
+
+    def parameter_groups(self, head_lr: float, backbone_lr: float) -> List[Dict[str, object]]:
+        """Build separate Adam parameter groups for linear heads and MobileNetV3 backbones."""
+        head_params = []
+        backbone_params = []
+        for branch_name in SMIRK_BRANCH_NAMES:
+            branch = getattr(self, branch_name)
+            head_params.extend(param for param in branch.head.parameters() if param.requires_grad)
+            backbone_params.extend(param for param in branch.encoder.parameters() if param.requires_grad)
+        groups: List[Dict[str, object]] = [{'params': head_params, 'lr': head_lr}]
+        if backbone_params:
+            groups.append({'params': backbone_params, 'lr': backbone_lr})
+        return groups
+
     def forward(self, image: Tensor) -> Dict[str, Tensor]:
         """Predict GNM parameters and camera from ``(B, 3, 224, 224)`` RGB images.
 
@@ -104,6 +156,17 @@ class GNMEncoder(nn.Module):
         batch_size = image.shape[0]
         pose = self.pose_encoder(image)
 
+        identity_active = self.shape_encoder(image)
+        expression_active = self.expression_encoder(image)
+        if self.restrict_facial_dims:
+            identity = identity_active.new_zeros(batch_size, self.identity_dim)
+            identity.index_copy_(1, self.identity_indices, identity_active)
+            expression = expression_active.new_zeros(batch_size, self.expression_dim)
+            expression.index_copy_(1, self.expression_indices, expression_active)
+        else:
+            identity = identity_active
+            expression = expression_active
+
         rotations = pose.new_zeros(batch_size, self.num_joints, 3)
         rotations[:, self.head_joint] = pose[:, :3]
 
@@ -113,8 +176,8 @@ class GNMEncoder(nn.Module):
         camera = torch.cat([scale, self.initial_camera[:, 1:] + pose[:, 4:6]], dim=1)
 
         return {
-            'identity': self.shape_encoder(image),
-            'expression': self.expression_encoder(image),
+            'identity': identity,
+            'expression': expression,
             'rotations': rotations,
             'translation': pose.new_zeros(batch_size, 3),
             'camera': camera,

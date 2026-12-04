@@ -16,16 +16,16 @@ The adaptation proceeds in two phases:
 
 1. **Phase 1: Renderer and Geometry Compatibility (Verified)**
    Single-image overfitting (`scripts/fit_single.py --hockey-mask`) aligns GNM's 170 head-identity and 350 regional expression parameters to FLAME's rendered mesh via 3D point-to-plane and normal fitting, followed by differentiable image-space render refinement. Compatibility is validated via pixel error maps (`scripts/make_diff_heatmap.py`) and side-by-side frozen `SmirkGenerator` reconstructions.
-2. **Phase 2: Direct `GNMEncoder` Training (Planned)**
-   Replaces SMIRK's FLAME encoder heads with `GNMEncoder` (`src/smirk_gnm/gnm_encoder.py`), initializes the three MobileNetV3 backbones from `SMIRK_em1.pt`, and retrains only the encoder on GPU through `GNM -> GNMRenderer -> Frozen SmirkGenerator`.
+2. **Phase 2: Direct `GNMEncoder` Training (Active)**
+   Replaces SMIRK's FLAME encoder heads with `GNMEncoder` (`src/smirk_gnm/gnm_encoder.py`, predicting the 170 `head_*` identity and 350 facial expression subspace by default), initializes the three MobileNetV3 backbones from `SMIRK_em1.pt`, and retrains only the encoder on GPU in two stages: FLAME teacher render warm-start (`--stage teacher`), followed by pure self-supervised fine-tuning (`--stage selfsup`, zero FLAME).
 
 ## Repository Layout
 
 ```text
 smirk-gnm/
-├── src/smirk_gnm/        # Core modules (env.py, geometry.py, gnm_encoder.py, gnm_renderer.py, heatmap.py)
-├── scripts/              # CLI entrypoints (fit_single.py, make_diff_heatmap.py, smoke checks)
-├── tests/                # Unit tests (test_env.py, test_geometry.py, test_heatmap.py)
+├── src/smirk_gnm/        # Core modules (env, geometry, gnm_encoder, gnm_renderer, losses, dataset, heatmap)
+├── scripts/              # CLI entrypoints (fit_single, prepare_dataset, train_encoder, infer_encoder, checks)
+├── tests/                # Unit tests (test_env, test_geometry, test_heatmap, test_losses)
 ├── configs/              # Path template and environment specs (baseline server + modern local)
 ├── patches/              # Upstream SMIRK patch for modern/Mac local runs only
 ├── docs/results/         # Curated milestone figures and summary.json files
@@ -64,12 +64,19 @@ python scripts/make_diff_heatmap.py --run-dir outputs/phase1_hockey_mask --gain 
 ```
 Common options: `--images <paths>`, `--params <file.npz>`, `--render-refine-steps <N>` (default `100`), `--head-dims <N>` (default `170`).
 
-**Phase 2 encoder forward/backward smoke check:**
+**Phase 2 dataset prep, two-stage `GNMEncoder` training, and standalone inference (GPU server):**
 ```bash
-python scripts/check_encoder_pipeline.py \
-  --gnm-repo "$GNM_REPO" --smirk-repo "$SMIRK_REPO" \
-  --model "$GNM_MODEL" --checkpoint "$SMIRK_CHECKPOINT" \
-  --image "$SMIRK_REPO/samples/test_image1.png" --output outputs/smoke_encoder --device cuda
+# 1. Preprocess a raw face image folder (e.g. CelebA) into 224x224 crops + landmarks
+python scripts/prepare_dataset.py --input-dir /path/to/faces --output-dir outputs/dataset --max-images 5000
+
+# 2. Stage 1: FLAME teacher render warm-start (freezes backbones for first 2 epochs)
+python scripts/train_encoder.py --stage teacher --data-dir outputs/dataset --output-dir outputs/stage1_teacher --epochs 15
+
+# 3. Stage 2: Pure self-supervised fine-tuning (zero FLAME)
+python scripts/train_encoder.py --stage selfsup --data-dir outputs/dataset --resume outputs/stage1_teacher/best.pt --output-dir outputs/stage2_selfsup --epochs 10
+
+# 4. Standalone zero-FLAME inference
+python scripts/infer_encoder.py --encoder-checkpoint outputs/stage2_selfsup/best.pt --images "$SMIRK_REPO/samples/test_image1.png" --output-dir outputs/infer
 ```
 
 ## Phase 1 Benchmark (`docs/results/phase1_hockey_mask/`)

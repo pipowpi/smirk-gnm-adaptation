@@ -1,0 +1,151 @@
+"""Preprocess a folder of face images into 224x224 crops and MediaPipe landmarks for training."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import random
+import sys
+from pathlib import Path
+from typing import Any, List, Optional, Tuple
+
+import cv2
+import numpy as np
+from skimage.transform import estimate_transform, warp
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT / 'src'))
+
+from smirk_gnm.env import resolve_project_paths
+from smirk_gnm.gnm_renderer import SMIRK_IMAGE_SIZE
+
+IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp'}
+
+
+def parse_args() -> argparse.Namespace:
+    """Parse CLI arguments for dataset preprocessing."""
+    defaults = resolve_project_paths()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--input-dir', type=Path, required=True, help='Folder containing raw face images (e.g. CelebA)')
+    parser.add_argument('--output-dir', type=Path, required=True, help='Destination folder for crops, landmarks, and manifest.json')
+    parser.add_argument('--smirk-repo', type=Path, default=defaults['smirk_repo'])
+    parser.add_argument('--max-images', type=int, default=0, help='Optional cap on processed images (0 = all)')
+    parser.add_argument('--val-ratio', type=float, default=0.1, help='Fraction of valid samples assigned to val split')
+    parser.add_argument('--seed', type=int, default=42)
+    return parser.parse_args()
+
+
+def discover_images(input_dir: Path) -> List[Path]:
+    """Recursively list supported image files under ``input_dir`` in deterministic order."""
+    return sorted(
+        path for path in input_dir.rglob('*')
+        if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS
+    )
+
+
+def crop_with_mediapipe(
+    image_path: Path,
+    run_mediapipe: Any,
+) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """Detect landmarks and warp the face to a 224x224 RGB crop matching SMIRK preprocessing."""
+    bgr = cv2.imread(str(image_path))
+    if bgr is None:
+        return None
+    landmarks = run_mediapipe(bgr)
+    if landmarks is None:
+        return None
+    landmarks_2d = landmarks[:, :2]
+    left, top = landmarks_2d.min(axis=0)
+    right, bottom = landmarks_2d.max(axis=0)
+    crop_size = int(((right - left + bottom - top) / 2.0) * 1.4)
+    if crop_size < 16:
+        return None
+
+    center_x = (left + right) / 2.0
+    center_y = (top + bottom) / 2.0
+    src_pts = np.array([
+        [center_x - crop_size / 2.0, center_y - crop_size / 2.0],
+        [center_x - crop_size / 2.0, center_y + crop_size / 2.0],
+        [center_x + crop_size / 2.0, center_y - crop_size / 2.0],
+    ])
+    dst_pts = np.array([[0, 0], [0, SMIRK_IMAGE_SIZE - 1], [SMIRK_IMAGE_SIZE - 1, 0]])
+    transform = estimate_transform('similarity', src_pts, dst_pts)
+    warped_bgr = warp(
+        bgr, transform.inverse, output_shape=(SMIRK_IMAGE_SIZE, SMIRK_IMAGE_SIZE), preserve_range=True
+    ).astype(np.uint8)
+    warped_lm = (transform.params @ np.column_stack([landmarks_2d, np.ones(len(landmarks_2d))]).T).T[:, :2]
+    return warped_bgr, warped_lm.astype(np.float32)
+
+
+def main() -> None:
+    """Crop raw face images, extract landmarks, and write ``manifest.json`` with train/val splits."""
+    args = parse_args()
+    smirk_repo = args.smirk_repo.resolve()
+    input_dir = args.input_dir.resolve()
+    output_dir = args.output_dir.resolve()
+
+    sys.path.insert(0, str(smirk_repo))
+    # Upstream SMIRK's mediapipe helper resolves assets/face_landmarker.task relative to cwd.
+    os.chdir(smirk_repo)
+    from utils.mediapipe_utils import run_mediapipe
+
+    candidates = discover_images(input_dir)
+    if not candidates:
+        raise SystemExit(f'No images found under {input_dir}')
+
+    rng = random.Random(args.seed)
+    rng.shuffle(candidates)
+    if args.max_images > 0:
+        candidates = candidates[:args.max_images]
+
+    crops_dir = output_dir / 'crops'
+    landmarks_dir = output_dir / 'landmarks'
+    crops_dir.mkdir(parents=True, exist_ok=True)
+    landmarks_dir.mkdir(parents=True, exist_ok=True)
+
+    samples = []
+    skipped = 0
+    for idx, image_path in enumerate(candidates):
+        result = crop_with_mediapipe(image_path, run_mediapipe)
+        if result is None:
+            skipped += 1
+            continue
+        warped_bgr, warped_lm = result
+        sample_name = f'{idx:06d}_{image_path.stem}'
+        crop_rel = f'crops/{sample_name}.png'
+        lm_rel = f'landmarks/{sample_name}.npy'
+        cv2.imwrite(str(output_dir / crop_rel), warped_bgr)
+        np.save(output_dir / lm_rel, warped_lm)
+        samples.append({
+            'name': sample_name,
+            'crop': crop_rel,
+            'landmarks': lm_rel,
+        })
+        if len(samples) % 250 == 0:
+            print(f'Processed {len(samples)} valid faces ({skipped} skipped)...', flush=True)
+
+    if not samples:
+        raise SystemExit('No valid faces were detected in the input directory.')
+
+    val_count = max(1, int(round(len(samples) * args.val_ratio))) if len(samples) > 1 else 0
+    for idx, record in enumerate(samples):
+        record['split'] = 'val' if idx < val_count else 'train'
+
+    manifest = {
+        'total_valid': len(samples),
+        'total_skipped': skipped,
+        'train_count': len(samples) - val_count,
+        'val_count': val_count,
+        'samples': samples,
+    }
+    (output_dir / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+    print(
+        f'Prepared {len(samples)} samples '
+        f'(train={manifest["train_count"]}, val={manifest["val_count"]}, skipped={skipped}) '
+        f'in {output_dir}',
+        flush=True,
+    )
+
+
+if __name__ == '__main__':
+    main()
