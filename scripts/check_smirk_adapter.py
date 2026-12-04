@@ -1,4 +1,4 @@
-"""Verify GNM -> SMIRK-style image gradients; no FLAME fitting or training."""
+"""Verify GNM -> SMIRK-style image gradients without FLAME fitting or training."""
 import argparse
 import json
 from pathlib import Path

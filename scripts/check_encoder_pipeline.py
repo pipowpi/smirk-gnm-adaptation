@@ -22,7 +22,7 @@ def main():
     torch.manual_seed(123)
     device = torch.device(a.device)
     if device.type == 'cuda' and not torch.cuda.is_available():
-        raise RuntimeError('CUDA requested but unavailable; refusing CPU fallback')
+        raise RuntimeError('CUDA requested but unavailable, refusing CPU fallback')
     model = gnm_pytorch.GNM.from_custom_file(a.model).to(device).eval()
     renderer = GNMRenderer(model).to(device)
     neutral = model.template_vertex_positions[renderer.vertex_ids].detach()
@@ -56,7 +56,7 @@ def main():
     Image.fromarray((rendered[0].detach().cpu().permute(1, 2, 0).clamp(0, 1).numpy() * 255).astype('uint8')).save(out/'untrained_gnm.png')
     report = {'device': str(device), 'loaded_backbone_tensors': loaded,
         'output_shapes': {k: list(v.shape) for k, v in params.items()}, 'gradient_norms': gradients,
-        'scope': 'CPU connectivity test with new untrained heads; not image reconstruction accuracy. Head joint only; neck, eye rotations and root translation fixed. Full identity/expression spaces provisional.'}
+        'scope': 'CPU connectivity test with new untrained heads, not image reconstruction accuracy. Head joint only, with neck, eye rotations, and root translation fixed. Full identity/expression spaces provisional.'}
     (out/'report.json').write_text(json.dumps(report, indent=2)+'\n')
     print(json.dumps(report, indent=2))
 

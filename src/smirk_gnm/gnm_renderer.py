@@ -46,7 +46,7 @@ class GNMRenderer(Renderer):
         albedo = torch.full((1, len(vertex_ids), 3), 180.0 / 255.0, device=vertex_ids.device)
         self.register_buffer('face_colors', face_vertices(albedo, compact_faces))
 
-        # Mesh is already truncated to GNM's hockey_mask; disable superclass FLAME masking.
+        # Mesh is already truncated to GNM's hockey_mask, so disable superclass FLAME masking.
         self.render_full_head = True
 
     def forward(

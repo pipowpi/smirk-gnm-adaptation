@@ -77,7 +77,7 @@ class GNMEncoder(nn.Module):
     def forward(self, image: Tensor) -> Dict[str, Tensor]:
         """Predict GNM parameters and camera from ``(B, 3, 224, 224)`` RGB images.
 
-        Only the ``head`` joint rotation is predicted; neck and eye joints plus
+        Only the ``head`` joint rotation is predicted. Neck and eye joints plus
         root translation remain zero to avoid conflating pose with camera.
 
         Returns:

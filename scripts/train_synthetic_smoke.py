@@ -1,6 +1,6 @@
 """CUDA-only optimizer wiring test using synthetic GNM landmark targets.
 
-This deliberately fits one artificial pair; it is not real-image training or
+This deliberately fits one artificial pair. It is not real-image training or
 evidence of generalization. No FLAME parameters or fitting are used.
 """
 import argparse
@@ -16,7 +16,7 @@ def main():
         p.add_argument('--' + name, required=True)
     p.add_argument('--steps', type=int, default=30)
     a = p.parse_args()
-    assert torch.cuda.is_available(), 'CUDA required; no CPU fallback'
+    assert torch.cuda.is_available(), 'CUDA required, no CPU fallback'
     assert a.steps > 0
     sys.path[:0] = [a.gnm_repo, a.smirk_repo, str(Path(__file__).resolve().parents[1] / 'src')]
     from gnm.shape import gnm_pytorch
@@ -73,11 +73,11 @@ def main():
     report = {'gpu': torch.cuda.get_device_name(0), 'steps': a.steps,
         'initial_landmark_mse': history[0]['landmark_mse'], 'final_landmark_mse': final.item(),
         'decreased': final.item() < history[0]['landmark_mse'], 'history': history,
-        'scope': 'Synthetic one-pair optimizer smoke test only; NOT trained on human photographs.'}
+        'scope': 'Synthetic one-pair optimizer smoke test only, NOT trained on human photographs.'}
     (out/'synthetic_smoke.json').write_text(json.dumps(report, indent=2)+'\n')
     print(json.dumps({k:v for k,v in report.items() if k != 'history'}, indent=2))
     if not report['decreased']:
-        raise RuntimeError('Optimizer test did not reduce landmark error; inspect report')
+        raise RuntimeError('Optimizer test did not reduce landmark error, inspect report')
 
 
 if __name__ == '__main__':
