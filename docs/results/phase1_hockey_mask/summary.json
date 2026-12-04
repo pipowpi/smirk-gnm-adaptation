@@ -1,0 +1,367 @@
+{
+  "version": "fit_pipeline_v2",
+  "samples": [
+    {
+      "sample": "01_test_image1",
+      "source": "/Users/GopiSBU/Courses/CSE 527 - Intro to Computer Vision/Course Project/smirk/samples/test_image1.png",
+      "status": "completed",
+      "fit": {
+        "version": "fit_pipeline_v2",
+        "seconds": 5.368807709077373,
+        "units": "Native FLAME coordinates",
+        "identity_components": 170,
+        "coarse_dims": 80,
+        "fine_dims": 90,
+        "expression_components": 350,
+        "normal_weight": 0.15,
+        "normal_min_dot": 0.5,
+        "p2plane_weight": 1.0,
+        "p2point_weight": 0.15,
+        "tail_prior_mult": 4.0,
+        "refine_alignment": true,
+        "lip_contact_applied": [
+          {
+            "upper": 61,
+            "lower": 67,
+            "original_signed_gap": -0.0022759288549423218
+          },
+          {
+            "upper": 62,
+            "lower": 66,
+            "original_signed_gap": -0.0025157928466796875
+          },
+          {
+            "upper": 63,
+            "lower": 65,
+            "original_signed_gap": -0.0024994313716888428
+          }
+        ],
+        "expression_detail": true,
+        "aligned_neutral_landmarks": {
+          "mean": 0.005264717619866133,
+          "rms": 0.0063730208203196526,
+          "p95": 0.011242183856666088,
+          "max": 0.019013306125998497
+        },
+        "fitted_neutral_landmarks": {
+          "mean": 0.0030346522107720375,
+          "rms": 0.0038108595181256533,
+          "p95": 0.005995145067572594,
+          "max": 0.01214157696813345
+        },
+        "target_landmarks_before_expression": {
+          "mean": 0.004498958587646484,
+          "rms": 0.004974663257598877,
+          "p95": 0.007244916632771492,
+          "max": 0.010644839145243168
+        },
+        "target_landmarks_after_expression": {
+          "mean": 0.0024590673856437206,
+          "rms": 0.0031955677550286055,
+          "p95": 0.004554021637886763,
+          "max": 0.010503193363547325
+        },
+        "mouth_after_expression": {
+          "mean": 0.001800156431272626,
+          "rms": 0.0020072723273187876,
+          "p95": 0.003439173335209489,
+          "max": 0.003618913469836116
+        },
+        "eyes_after_expression": {
+          "mean": 0.0009976568398997188,
+          "rms": 0.0010985953267663717,
+          "p95": 0.0015303095569834113,
+          "max": 0.0016190517926588655
+        },
+        "target_surface_after_expression": {
+          "mean_nearest_vertex": 0.0036896208069074473,
+          "rms_nearest_vertex": 0.004985003145084099,
+          "mean_unsigned_normal_angle_deg": 16.000537872314453
+        },
+        "identity_norm": 5.159080505371094,
+        "expression_norm": 19.539356231689453,
+        "pose_recovery_max_error": 1.3383253895372864e-16,
+        "saved_mesh_reproduction_checked": true
+      },
+      "render_refine": {
+        "steps": 100,
+        "selected_step": 100,
+        "feasible_steps": 89,
+        "initial": {
+          "total": 0.08981199562549591,
+          "render_l1": 0.03853631019592285,
+          "mouth_render_l1": 0.021323634311556816,
+          "grad_l1": 0.013496432453393936,
+          "lmk_mse": 0.006826180033385754,
+          "nose_err": 0.0030955884139984846,
+          "mouth_err": 0.0018001574790105224
+        },
+        "final": {
+          "total": 0.06537728011608124,
+          "render_l1": 0.026458563283085823,
+          "mouth_render_l1": 0.013563483953475952,
+          "grad_l1": 0.011707568541169167,
+          "lmk_mse": 0.005032584071159363,
+          "nose_err": 0.0016134631587192416,
+          "mouth_err": 0.0016272428911179304
+        }
+      },
+      "translator": {
+        "render_mask_mode": "standalone_gnm_hockey_mask",
+        "silhouette_iou": 0.961579442024231,
+        "flame_full_image_mae": 0.03975413739681244,
+        "gnm_full_image_mae": 0.04074324294924736,
+        "flame_hull_mae": 0.01912315934896469,
+        "gnm_hull_mae": 0.019960323348641396,
+        "reconstruction_difference_mae": 0.007285283412784338,
+        "reconstruction_vs_flame_face_mae": 0.013287120498716831,
+        "render_difference_mae": 0.015590350143611431,
+        "render_face_mae": 0.027695516124367714,
+        "target_missing_pixels": 607,
+        "gnm_render_faces": 8870
+      }
+    },
+    {
+      "sample": "02_test_image2",
+      "source": "/Users/GopiSBU/Courses/CSE 527 - Intro to Computer Vision/Course Project/smirk/samples/test_image2.png",
+      "status": "completed",
+      "fit": {
+        "version": "fit_pipeline_v2",
+        "seconds": 5.225028541870415,
+        "units": "Native FLAME coordinates",
+        "identity_components": 170,
+        "coarse_dims": 80,
+        "fine_dims": 90,
+        "expression_components": 350,
+        "normal_weight": 0.15,
+        "normal_min_dot": 0.5,
+        "p2plane_weight": 1.0,
+        "p2point_weight": 0.15,
+        "tail_prior_mult": 4.0,
+        "refine_alignment": true,
+        "lip_contact_applied": [
+          {
+            "upper": 61,
+            "lower": 67,
+            "original_signed_gap": -0.0039153993129730225
+          },
+          {
+            "upper": 62,
+            "lower": 66,
+            "original_signed_gap": -0.004593361169099808
+          },
+          {
+            "upper": 63,
+            "lower": 65,
+            "original_signed_gap": -0.004213329404592514
+          }
+        ],
+        "expression_detail": true,
+        "aligned_neutral_landmarks": {
+          "mean": 0.004650970920920372,
+          "rms": 0.005997978150844574,
+          "p95": 0.012675357982516289,
+          "max": 0.01779809594154358
+        },
+        "fitted_neutral_landmarks": {
+          "mean": 0.0031421727035194635,
+          "rms": 0.00389666180126369,
+          "p95": 0.006528415717184544,
+          "max": 0.011395815759897232
+        },
+        "target_landmarks_before_expression": {
+          "mean": 0.0070551540702581406,
+          "rms": 0.008406560868024826,
+          "p95": 0.014610684476792812,
+          "max": 0.01739569939672947
+        },
+        "target_landmarks_after_expression": {
+          "mean": 0.0024466433096677065,
+          "rms": 0.0030606528744101524,
+          "p95": 0.004823184572160244,
+          "max": 0.009038208052515984
+        },
+        "mouth_after_expression": {
+          "mean": 0.0022000139579176903,
+          "rms": 0.002476487308740616,
+          "p95": 0.004188728518784046,
+          "max": 0.0046325549483299255
+        },
+        "eyes_after_expression": {
+          "mean": 0.0009608655818738043,
+          "rms": 0.0010136341443285346,
+          "p95": 0.0013505937531590462,
+          "max": 0.0013932919828221202
+        },
+        "target_surface_after_expression": {
+          "mean_nearest_vertex": 0.0035810042864209673,
+          "rms_nearest_vertex": 0.004744258101235104,
+          "mean_unsigned_normal_angle_deg": 17.519695281982422
+        },
+        "identity_norm": 4.756932258605957,
+        "expression_norm": 20.693191528320312,
+        "pose_recovery_max_error": 1.2719202621569003e-16,
+        "saved_mesh_reproduction_checked": true
+      },
+      "render_refine": {
+        "steps": 100,
+        "selected_step": 100,
+        "feasible_steps": 101,
+        "initial": {
+          "total": 0.09616799652576447,
+          "render_l1": 0.044783249497413635,
+          "mouth_render_l1": 0.039120376110076904,
+          "grad_l1": 0.01361101120710373,
+          "lmk_mse": 0.00683197844773531,
+          "nose_err": 0.003440708154812455,
+          "mouth_err": 0.002200013492256403
+        },
+        "final": {
+          "total": 0.06511803716421127,
+          "render_l1": 0.027110295370221138,
+          "mouth_render_l1": 0.020633986219763756,
+          "grad_l1": 0.012064002454280853,
+          "lmk_mse": 0.004648756235837936,
+          "nose_err": 0.00199425988830626,
+          "mouth_err": 0.0018402334535494447
+        }
+      },
+      "translator": {
+        "render_mask_mode": "standalone_gnm_hockey_mask",
+        "silhouette_iou": 0.9688841700553894,
+        "flame_full_image_mae": 0.0425826720893383,
+        "gnm_full_image_mae": 0.04366963729262352,
+        "flame_hull_mae": 0.014970722608268261,
+        "gnm_hull_mae": 0.015213078819215298,
+        "reconstruction_difference_mae": 0.005979567300528288,
+        "reconstruction_vs_flame_face_mae": 0.012401032261550426,
+        "render_difference_mae": 0.013281815685331821,
+        "render_face_mae": 0.028483472764492035,
+        "target_missing_pixels": 574,
+        "gnm_render_faces": 8870
+      }
+    },
+    {
+      "sample": "03_skarsgard_frame74",
+      "source": "/Users/GopiSBU/Documents/ChatGPT/Computer Vision Projects/flame_gnm_fitting/outputs/pipeline_v2_hockey/skarsgard_frame74.png",
+      "status": "completed",
+      "fit": {
+        "version": "fit_pipeline_v2",
+        "seconds": 5.523686916800216,
+        "units": "Native FLAME coordinates",
+        "identity_components": 170,
+        "coarse_dims": 80,
+        "fine_dims": 90,
+        "expression_components": 350,
+        "normal_weight": 0.15,
+        "normal_min_dot": 0.5,
+        "p2plane_weight": 1.0,
+        "p2point_weight": 0.15,
+        "tail_prior_mult": 4.0,
+        "refine_alignment": true,
+        "lip_contact_applied": [
+          {
+            "upper": 61,
+            "lower": 67,
+            "original_signed_gap": -0.002329297363758087
+          },
+          {
+            "upper": 62,
+            "lower": 66,
+            "original_signed_gap": -0.00258597731590271
+          },
+          {
+            "upper": 63,
+            "lower": 65,
+            "original_signed_gap": -0.0024964064359664917
+          }
+        ],
+        "expression_detail": true,
+        "aligned_neutral_landmarks": {
+          "mean": 0.004463396035134792,
+          "rms": 0.0056430138647556305,
+          "p95": 0.00951898843050003,
+          "max": 0.016111040487885475
+        },
+        "fitted_neutral_landmarks": {
+          "mean": 0.0031349703203886747,
+          "rms": 0.0038244754541665316,
+          "p95": 0.00610338244587183,
+          "max": 0.01082588266581297
+        },
+        "target_landmarks_before_expression": {
+          "mean": 0.00544497836381197,
+          "rms": 0.006664058193564415,
+          "p95": 0.012078801169991493,
+          "max": 0.016097137704491615
+        },
+        "target_landmarks_after_expression": {
+          "mean": 0.0023228018544614315,
+          "rms": 0.0029772347770631313,
+          "p95": 0.004291043151170015,
+          "max": 0.010150379501283169
+        },
+        "mouth_after_expression": {
+          "mean": 0.0021576446015387774,
+          "rms": 0.0023478625807911158,
+          "p95": 0.0036660439800471067,
+          "max": 0.0037672475446015596
+        },
+        "eyes_after_expression": {
+          "mean": 0.0010673404904082417,
+          "rms": 0.0011028224835172296,
+          "p95": 0.0014232659013941884,
+          "max": 0.0015507397474721074
+        },
+        "target_surface_after_expression": {
+          "mean_nearest_vertex": 0.0037954528776934734,
+          "rms_nearest_vertex": 0.005338598567826772,
+          "mean_unsigned_normal_angle_deg": 14.098563194274902
+        },
+        "identity_norm": 4.895678520202637,
+        "expression_norm": 20.583587646484375,
+        "pose_recovery_max_error": 1.2586013583571652e-16,
+        "saved_mesh_reproduction_checked": true
+      },
+      "render_refine": {
+        "steps": 100,
+        "selected_step": 100,
+        "feasible_steps": 101,
+        "initial": {
+          "total": 0.08329643309116364,
+          "render_l1": 0.03434091806411743,
+          "mouth_render_l1": 0.019457919523119926,
+          "grad_l1": 0.012152677401900291,
+          "lmk_mse": 0.006411122623831034,
+          "nose_err": 0.0025005016941577196,
+          "mouth_err": 0.002157642040401697
+        },
+        "final": {
+          "total": 0.060081593692302704,
+          "render_l1": 0.023414744064211845,
+          "mouth_render_l1": 0.013276689685881138,
+          "grad_l1": 0.010697016492486,
+          "lmk_mse": 0.004663034342229366,
+          "nose_err": 0.0014898396329954267,
+          "mouth_err": 0.0017086716834455729
+        }
+      },
+      "translator": {
+        "render_mask_mode": "standalone_gnm_hockey_mask",
+        "silhouette_iou": 0.9640297293663025,
+        "flame_full_image_mae": 0.015629174187779427,
+        "gnm_full_image_mae": 0.01717444881796837,
+        "flame_hull_mae": 0.007478480692952871,
+        "gnm_hull_mae": 0.007922145538032055,
+        "reconstruction_difference_mae": 0.004746561404317617,
+        "reconstruction_vs_flame_face_mae": 0.009192179888486862,
+        "render_difference_mae": 0.013583491556346416,
+        "render_face_mae": 0.02601473592221737,
+        "target_missing_pixels": 625,
+        "gnm_render_faces": 8870
+      }
+    }
+  ],
+  "checkpoint": "/Users/GopiSBU/Courses/CSE 527 - Intro to Computer Vision/Course Project/smirk/pretrained_models/SMIRK_em1.pt",
+  "checkpoint_sha256": "26b234e3cc31a5de226bcba4321bb5d7343a2ad48234c028b57a1c2f8c2d22d0"
+}

@@ -1,0 +1,39 @@
+# Outputs, checkpoints, meshes, and heavy arrays
+outputs/
+/results/
+checkpoints/
+logs/
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.pkl
+*.npz
+*.npy
+*.ply
+*.obj
+*.stl
+*.mtl
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.mp4
+*.mov
+*.avi
+
+# Local environment & machine-specific path overrides
+.env
+configs/*.local.env
+configs/*.local.yaml
+
+# Python & OS
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.DS_Store
+Thumbs.db
