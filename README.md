@@ -6,8 +6,9 @@ Adapting the **SMIRK** 3D face reconstruction pipeline to support the **GNM** he
 
 ```text
 smirk-gnm/
-├── src/smirk_gnm/        # Core modules (GNMEncoder, GNMRenderer, lip_contact)
+├── src/smirk_gnm/        # Core modules (GNMEncoder, GNMRenderer, geometry, env)
 ├── scripts/              # Runnable entrypoints (Phase 1 fitting, smoke tests, error maps)
+├── tests/                # Fast unit tests (no external datasets or GPU required)
 ├── configs/              # Environment path templates for Mac local & NFS GPU cluster
 ├── patches/              # Minimal patch against upstream SMIRK
 ├── docs/results/         # Curated milestone figures & small JSON summaries
@@ -16,11 +17,12 @@ smirk-gnm/
 
 External dependencies (`smirk`, `gnm`, `pytorch3d`, `SMIRK_em1.pt`, `gnm_head.npz`, datasets) stay **outside** this repository and are configured via `.env` (see `configs/`).
 
-## Setup
+## Setup & tests
 
 ```bash
 pip install -e .
 cp configs/mac_local.env.example .env   # or configs/cluster_nfs.env.example on GPU cluster
+python -m unittest discover -s tests -v
 ```
 
 ## Phase 1 — Standalone `hockey_mask` single-image verification (completed: `v0.1-phase1-hockey-mask`)

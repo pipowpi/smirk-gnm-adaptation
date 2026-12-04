@@ -1,23 +1,15 @@
-"""SMIRK-GNM core package: GNM encoder, truncated GNM renderer, geometry, and env helpers."""
-from .env import git_metadata, load_env_file, resolve_project_paths
-from .geometry import (
-    LIP_CONTACT_PAIRS,
-    compute_vertex_normals,
-    contact_targets,
-    error_stats,
-    similarity,
-    so3_exp,
-)
+"""SMIRK-GNM core package.
 
-# GNMEncoder and GNMRenderer depend on timm / SMIRK's Renderer; import lazily or directly.
+Submodules:
+    - ``smirk_gnm.env``: Environment path resolution and Git provenance (stdlib only).
+    - ``smirk_gnm.geometry``: Pure PyTorch/NumPy mesh and alignment utilities.
+    - ``smirk_gnm.gnm_encoder``: MobileNetV3-based GNM parameter encoder.
+    - ``smirk_gnm.gnm_renderer``: Standalone GNM ``hockey_mask`` adapter for SMIRK's renderer.
+"""
+from .env import git_metadata, load_env_file, resolve_project_paths
+
 __all__ = [
-    'LIP_CONTACT_PAIRS',
-    'compute_vertex_normals',
-    'contact_targets',
-    'error_stats',
     'git_metadata',
     'load_env_file',
     'resolve_project_paths',
-    'similarity',
-    'so3_exp',
 ]
