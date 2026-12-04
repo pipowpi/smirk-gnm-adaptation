@@ -28,7 +28,7 @@ def load_env_file(env_path: Optional[Path] = None) -> Dict[str, str]:
         key, value = line.split('=', 1)
         key = key.strip()
         value = value.strip().strip('"').strip("'")
-        # Expand previously parsed keys (e.g. NFS_ROOT) as well as OS env vars.
+        # Expand previously parsed keys as well as OS environment variables.
         for prev_k, prev_v in parsed.items():
             value = value.replace(f'${prev_k}', prev_v)
         value = os.path.expanduser(os.path.expandvars(value))
@@ -36,10 +36,19 @@ def load_env_file(env_path: Optional[Path] = None) -> Dict[str, str]:
     return parsed
 
 
+def _default_smirk_checkpoint(smirk_repo: Path) -> Path:
+    """Prefer baseline SMIRK's trained_models/SMIRK_em1.pt, falling back to pretrained_models/."""
+    baseline = smirk_repo / 'trained_models/SMIRK_em1.pt'
+    if baseline.is_file():
+        return baseline
+    fallback = smirk_repo / 'pretrained_models/SMIRK_em1.pt'
+    return fallback if fallback.is_file() else baseline
+
+
 def resolve_project_paths(env_path: Optional[Path] = None) -> Dict[str, Path]:
     """Resolve external SMIRK, GNM, and model asset paths from env or ``.env``.
 
-    Precedence: active OS environment variables > ``.env`` file > local Mac defaults.
+    Precedence: active OS environment variables > ``.env`` file > local defaults.
     """
     file_env = load_env_file(env_path)
 
@@ -50,7 +59,7 @@ def resolve_project_paths(env_path: Optional[Path] = None) -> Dict[str, Path]:
     smirk_repo = get_path('SMIRK_REPO', _DEFAULT_EXTERNAL_DIR / 'smirk')
     gnm_repo = get_path('GNM_REPO', _DEFAULT_EXTERNAL_DIR / 'gnm')
     gnm_model = get_path('GNM_MODEL', Path.home() / '.cache/gnm/models/v3_0/gnm_head.npz')
-    smirk_ckpt = get_path('SMIRK_CHECKPOINT', smirk_repo / 'pretrained_models/SMIRK_em1.pt')
+    smirk_ckpt = get_path('SMIRK_CHECKPOINT', _default_smirk_checkpoint(smirk_repo))
     return {
         'smirk_repo': smirk_repo,
         'gnm_repo': gnm_repo,

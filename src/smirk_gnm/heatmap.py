@@ -4,7 +4,7 @@ from __future__ import annotations
 import struct
 import zlib
 from pathlib import Path
-from typing import List, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 PNG_SIGNATURE = b'\x89PNG\r\n\x1a\n'
 RGB_CHANNELS = 3
@@ -199,7 +199,7 @@ def discover_sample_dirs(run_dir: Path) -> List[Path]:
 def build_diff_heatmap(
     run_dir: Path,
     gain: float = 6.0,
-    output_path: Path | None = None,
+    output_path: Optional[Path] = None,
 ) -> Path:
     """Compose and write the 4-column FLAME vs. GNM diff heatmap for ``run_dir``."""
     samples = discover_sample_dirs(run_dir)

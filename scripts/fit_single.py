@@ -933,13 +933,16 @@ def render_refine_stage3(
     mouth_boost: float = 3.0,
     grad_weight: float = 0.8,
     hockey_mask: bool = False,
+    render_device: Optional[torch.device] = None,
 ) -> Dict[str, Any]:
     """Optional Stage 3: mouth-ROI boosted render L1 plus shading-gradient refinement."""
+    device = render_device or torch.device('cpu')
     saved = dict(np.load(output_dir / 'gnm_params.npz'))
     flame_params = result['params']
+    cam_dev = flame_params['cam'].to(device)
     with torch.no_grad():
-        target_verts = result['flame_output']['vertices'].detach()
-        ref_img = renderer(target_verts, flame_params['cam'])['rendered_img'].detach()
+        target_verts = result['flame_output']['vertices'].detach().to(device)
+        ref_img = renderer(target_verts, cam_dev)['rendered_img'].detach().cpu()
     ref_mask = (ref_img.abs().sum(dim=1) > 0).float()
 
     selected_faces, _ = select_gnm_render_faces(
@@ -947,10 +950,10 @@ def render_refine_stage3(
     )
     faces_tensor = torch.as_tensor(selected_faces, dtype=torch.long)[None]
 
-    gnm_renderer = copy.deepcopy(renderer)
+    gnm_renderer = copy.deepcopy(renderer).to(device)
     gnm_renderer.render_full_head = True
-    gnm_renderer.faces = faces_tensor
-    gnm_renderer.face_colors = build_gnm_face_colors(gnm, faces_tensor)
+    gnm_renderer.faces = faces_tensor.to(device)
+    gnm_renderer.face_colors = build_gnm_face_colors(gnm, faces_tensor).to(device)
 
     rotation = to_float_tensor(saved['rotation'])
     offset = to_float_tensor(saved['alignment_translation'])
@@ -986,7 +989,7 @@ def render_refine_stage3(
         )
         world_verts = scale * verts @ rotation.T + offset
         world_lm = scale * landmarks @ rotation.T + offset
-        rendered_img = gnm_renderer(world_verts, flame_params['cam'])['rendered_img']
+        rendered_img = gnm_renderer(world_verts.to(device), cam_dev)['rendered_img'].cpu()
         if not hockey_mask:
             rendered_img = rendered_img * ref_mask[:, None]
         return rendered_img, world_verts, world_lm, ident, expr, rot
@@ -1139,11 +1142,14 @@ def translator_test(
     face_vertices: Any,
     raw_triangle_mask: bool = False,
     hockey_mask: bool = False,
+    render_device: Optional[torch.device] = None,
 ) -> Dict[str, Any]:
     """Render fitted GNM mesh and compare frozen SMIRK translator output against FLAME."""
+    device = render_device or torch.device('cpu')
     with torch.no_grad():
-        baseline = renderer(result['flame_output']['vertices'], result['params']['cam'])
-        ref_img = baseline['rendered_img']
+        cam_dev = result['params']['cam'].to(device)
+        baseline = renderer(result['flame_output']['vertices'].to(device), cam_dev)
+        ref_img = baseline['rendered_img'].cpu()
         ref_mask = (ref_img.abs().sum(dim=1, keepdim=True) > 0).float()
 
         selected_faces, mask_mode = select_gnm_render_faces(
@@ -1155,12 +1161,13 @@ def translator_test(
             neutral_gnm=result['neutral_gnm'],
             flame_final_mask=getattr(renderer, 'final_mask', None),
         )
-        gnm_renderer = copy.deepcopy(renderer)
+        gnm_renderer = copy.deepcopy(renderer).to(device)
         gnm_renderer.render_full_head = True
-        gnm_renderer.faces = torch.tensor(selected_faces, dtype=torch.long)[None]
+        faces_tensor = torch.tensor(selected_faces, dtype=torch.long)[None]
+        gnm_renderer.faces = faces_tensor.to(device)
         colors = torch.full_like(result['world_vertices'], SMIRK_ALBEDO_GRAY)
-        gnm_renderer.face_colors = face_vertices(colors, gnm_renderer.faces)
-        rendered_raw = gnm_renderer(result['world_vertices'], result['params']['cam'])['rendered_img']
+        gnm_renderer.face_colors = face_vertices(colors, faces_tensor).to(device)
+        rendered_raw = gnm_renderer(result['world_vertices'].to(device), cam_dev)['rendered_img'].cpu()
         rendered = rendered_raw if (hockey_mask or raw_triangle_mask) else rendered_raw * ref_mask
 
         torch.manual_seed(42)
@@ -1168,7 +1175,7 @@ def translator_test(
         hull = torch.from_numpy(create_mask(landmarks_2d, (SMIRK_IMAGE_SIZE, SMIRK_IMAGE_SIZE))).float().unsqueeze(0)
         render_mask = 1.0 - (ref_img == 0).all(dim=1, keepdim=True).float()
         points, _ = masking.mesh_based_mask_uniform_faces(
-            baseline['transformed_vertices'],
+            baseline['transformed_vertices'].cpu(),
             flame_faces=flame.faces_tensor,
             face_probabilities=masking.load_probabilities_per_FLAME_triangle(),
             mask_ratio=0.05,
@@ -1181,8 +1188,8 @@ def translator_test(
             point_mask[idx, :, points[idx, :bound[idx], 1], points[idx, :bound[idx], 0]] = 1
         masked_input = masking.masking(image, hull, image * point_mask, 10, rendered_mask=render_mask)
 
-        rec_flame = generator(torch.cat([ref_img, masked_input], dim=1))
-        rec_gnm = generator(torch.cat([rendered, masked_input], dim=1))
+        rec_flame = generator(torch.cat([ref_img, masked_input], dim=1).to(device)).cpu()
+        rec_gnm = generator(torch.cat([rendered, masked_input], dim=1).to(device)).cpu()
 
         for name, img_tensor in (
             ('input', image),
@@ -1226,12 +1233,45 @@ def translator_test(
         return report
 
 
+def load_torch_checkpoint(path: Path) -> Dict[str, Any]:
+    """Load a PyTorch checkpoint across PyTorch 1.x and 2.x versions."""
+    try:
+        return torch.load(path, map_location='cpu', weights_only=True)
+    except TypeError:
+        return torch.load(path, map_location='cpu')
+
+
+def resolve_flame_model_path(smirk_repo: Path, explicit: Optional[Path]) -> Path:
+    """Prefer baseline SMIRK generic_model.pkl, falling back to generic_model_numpy.pkl."""
+    if explicit is not None:
+        return explicit.resolve()
+    baseline = smirk_repo / 'assets/FLAME2020/generic_model.pkl'
+    if baseline.is_file():
+        return baseline
+    fallback = smirk_repo / 'assets/FLAME2020/generic_model_numpy.pkl'
+    return fallback if fallback.is_file() else baseline
+
+
+def resolve_checkpoint_path(smirk_repo: Path, explicit: Optional[Path]) -> Path:
+    """Prefer baseline SMIRK trained_models/SMIRK_em1.pt, falling back to pretrained_models/."""
+    if explicit is not None:
+        return explicit.resolve()
+    baseline = smirk_repo / 'trained_models/SMIRK_em1.pt'
+    if baseline.is_file():
+        return baseline
+    fallback = smirk_repo / 'pretrained_models/SMIRK_em1.pt'
+    return fallback if fallback.is_file() else baseline
+
+
 def parse_args() -> argparse.Namespace:
     defaults = resolve_project_paths()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--smirk', type=Path, default=defaults['smirk_repo'])
     parser.add_argument('--gnm-repo', type=Path, default=defaults['gnm_repo'])
     parser.add_argument('--gnm-model', type=Path, default=defaults['gnm_model'])
+    parser.add_argument('--checkpoint', type=Path, default=None)
+    parser.add_argument('--flame-model', type=Path, default=None)
+    parser.add_argument('--device', choices=['cpu', 'cuda'], default='cuda' if torch.cuda.is_available() else 'cpu')
     parser.add_argument('--images', nargs='+', type=Path)
     parser.add_argument('--params', type=Path)
     parser.add_argument('--out', type=Path, default=REPO_ROOT / 'outputs/phase1_fit')
@@ -1317,7 +1357,8 @@ def main() -> None:
     from gnm.shape import gnm_pytorch
     from src.FLAME.FLAME import FLAME
 
-    flame = FLAME(flame_model_path=str(args.smirk / 'assets/FLAME2020/generic_model_numpy.pkl')).cpu().eval()
+    flame_model_path = resolve_flame_model_path(args.smirk, args.flame_model)
+    flame = FLAME(flame_model_path=str(flame_model_path)).cpu().eval()
     gnm = gnm_pytorch.GNM.from_custom_file(str(args.gnm_model)).cpu().eval()
     gnm.LANDMARK_TYPE = gnm_pytorch.GNMLandmarksType.HEAD_SPARSE_68
 
@@ -1342,6 +1383,10 @@ def main() -> None:
         print(json.dumps(result['report'], indent=2))
         return
 
+    render_device = torch.device(args.device)
+    if render_device.type == 'cuda' and not torch.cuda.is_available():
+        raise RuntimeError('CUDA requested via --device cuda, but no GPU is available')
+
     import src.smirk_encoder as smirk_enc
     import timm
 
@@ -1354,19 +1399,22 @@ def main() -> None:
     from src.renderer.renderer import Renderer
     from src.renderer.util import face_vertices
     from src.smirk_generator import SmirkGenerator
-    from utils.image_utils import create_mask
+    try:
+        from datasets.base_dataset import create_mask
+    except ImportError:
+        from utils.image_utils import create_mask
     from utils.mediapipe_utils import run_mediapipe
 
-    checkpoint_path = args.smirk / 'pretrained_models/SMIRK_em1.pt'
-    checkpoint = torch.load(checkpoint_path, map_location='cpu', weights_only=True)
+    checkpoint_path = resolve_checkpoint_path(args.smirk, args.checkpoint)
+    checkpoint = load_torch_checkpoint(checkpoint_path)
     encoder = smirk_enc.SmirkEncoder().cpu().eval()
-    generator = SmirkGenerator(in_channels=6, out_channels=3, init_features=32, res_blocks=5).cpu().eval()
+    generator = SmirkGenerator(in_channels=6, out_channels=3, init_features=32, res_blocks=5).to(render_device).eval()
     for prefix, module in (('smirk_encoder.', encoder), ('smirk_generator.', generator)):
         weights = {key[len(prefix):]: val for key, val in checkpoint.items() if key.startswith(prefix)}
         module.load_state_dict(weights, strict=True)
         for param in module.parameters():
             param.requires_grad_(False)
-    renderer = Renderer().cpu().eval()
+    renderer = Renderer().to(render_device).eval()
 
     sources = resolve_sample_images(args.smirk, args.out, args.images)
     summary: List[Dict[str, Any]] = []
@@ -1389,6 +1437,7 @@ def main() -> None:
                     sample_out,
                     steps=args.render_refine_steps,
                     hockey_mask=args.hockey_mask,
+                    render_device=render_device,
                 )
             translator_report = translator_test(
                 fit_result,
@@ -1404,6 +1453,7 @@ def main() -> None:
                 face_vertices,
                 raw_triangle_mask=args.raw_triangle_mask,
                 hockey_mask=args.hockey_mask,
+                render_device=render_device,
             )
             summary.append({
                 'sample': sample_name,

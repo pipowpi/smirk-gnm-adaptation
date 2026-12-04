@@ -71,7 +71,10 @@ def main() -> None:
     camera = compute_neutral_camera(model, renderer.vertex_ids)[None]
 
     encoder = GNMEncoder(model, camera).to(device).eval()
-    checkpoint = torch.load(args.checkpoint, map_location='cpu', weights_only=True)
+    try:
+        checkpoint = torch.load(args.checkpoint, map_location='cpu', weights_only=True)
+    except TypeError:
+        checkpoint = torch.load(args.checkpoint, map_location='cpu')
     encoder.load_smirk_backbones(checkpoint)
 
     # Freeze feature extractors for the small optimizer test, including BN stats.

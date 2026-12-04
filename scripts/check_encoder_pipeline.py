@@ -72,7 +72,10 @@ def main() -> None:
     camera = compute_neutral_camera(model, renderer.vertex_ids)
 
     encoder = GNMEncoder(model, camera).to(device).eval()
-    checkpoint = torch.load(args.checkpoint, map_location='cpu', weights_only=True)
+    try:
+        checkpoint = torch.load(args.checkpoint, map_location='cpu', weights_only=True)
+    except TypeError:
+        checkpoint = torch.load(args.checkpoint, map_location='cpu')
     loaded = encoder.load_smirk_backbones(checkpoint)
 
     image = load_resized_rgb_tensor(args.image, device)
