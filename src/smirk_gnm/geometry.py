@@ -1,0 +1,124 @@
+"""Pure geometry and mesh-math utilities shared across SMIRK-GNM fitting and training."""
+from __future__ import annotations
+
+from typing import Dict, List, Tuple
+
+import numpy as np
+import torch
+
+# Inner-lip landmark index pairs (upper, lower) in standard 68-landmark topology.
+LIP_CONTACT_PAIRS: Tuple[Tuple[int, int], ...] = ((61, 67), (62, 66), (63, 65))
+
+
+def contact_targets(landmarks: np.ndarray) -> Tuple[np.ndarray, List[Dict[str, float]]]:
+    """Clamp inverted canonical-Y inner-lip gaps to their vertical midpoint.
+
+    Neutral FLAME targets can exhibit slightly negative vertical gaps between
+    inner upper and lower lip landmarks. Rather than permuting landmark IDs,
+    this clamps negative gaps to contact while preserving open gaps and X/Z.
+
+    Args:
+        landmarks: Array of shape ``(68, 3)`` in canonical coordinates.
+
+    Returns:
+        Tuple of ``(adjusted_landmarks, changes)`` where ``changes`` lists each
+        clamped pair and its original signed Y gap.
+    """
+    target = np.array(landmarks, copy=True)
+    changed: List[Dict[str, float]] = []
+    for upper, lower in LIP_CONTACT_PAIRS:
+        gap = float(target[upper, 1] - target[lower, 1])
+        if gap < 0.0:
+            midpoint = 0.5 * (target[upper, 1] + target[lower, 1])
+            target[upper, 1] = midpoint
+            target[lower, 1] = midpoint
+            changed.append({'upper': upper, 'lower': lower, 'original_signed_gap': gap})
+    return target, changed
+
+
+def similarity(
+    source: np.ndarray,
+    target: np.ndarray,
+    scaling: bool = True,
+) -> Tuple[float, np.ndarray, np.ndarray]:
+    """Estimate Umeyama 3D similarity (or rigid) alignment from source to target.
+
+    Computes ``(scale, rotation, translation)`` minimizing
+    ``||scale * (source @ rotation.T) + translation - target||_F^2`` with
+    ``det(rotation) == +1`` (no reflection).
+
+    Args:
+        source: Point set of shape ``(N, 3)``.
+        target: Corresponding point set of shape ``(N, 3)``.
+        scaling: If ``False``, fix ``scale = 1.0`` (rigid Procrustes).
+
+    Returns:
+        Tuple ``(scale, rotation, translation)`` with shapes ``(), (3, 3), (3,)``.
+    """
+    x = np.asarray(source, dtype=np.float64)
+    y = np.asarray(target, dtype=np.float64)
+    xc, yc = x - x.mean(axis=0), y - y.mean(axis=0)
+    u, singular_vals, vt = np.linalg.svd(xc.T @ yc)
+
+    fix = np.eye(3)
+    fix[2, 2] = np.sign(np.linalg.det(vt.T @ u.T))
+    rotation = vt.T @ fix @ u.T
+    scale = float(np.sum(singular_vals * np.diag(fix)) / np.sum(xc * xc)) if scaling else 1.0
+    translation = y.mean(axis=0) - scale * (x.mean(axis=0) @ rotation.T)
+    return scale, rotation, translation
+
+
+def error_stats(deltas: np.ndarray) -> Dict[str, float]:
+    """Summarize Euclidean error norms for an ``(..., 3)`` residual array."""
+    distances = np.linalg.norm(deltas, axis=-1)
+    return {
+        'mean': float(distances.mean()),
+        'rms': float(np.sqrt(np.mean(distances * distances))),
+        'p95': float(np.quantile(distances, 0.95)),
+        'max': float(distances.max()),
+    }
+
+
+def compute_vertex_normals(vertices: torch.Tensor, faces: torch.Tensor) -> torch.Tensor:
+    """Compute differentiable area-weighted unit vertex normals.
+
+    Args:
+        vertices: Vertex coordinates of shape ``(V, 3)``.
+        faces: Triangle vertex indices of shape ``(F, 3)`` (dtype ``long``).
+
+    Returns:
+        Unit vertex normals of shape ``(V, 3)``.
+    """
+    v0 = vertices[faces[:, 0]]
+    v1 = vertices[faces[:, 1]]
+    v2 = vertices[faces[:, 2]]
+    face_normals = torch.linalg.cross(v1 - v0, v2 - v0, dim=-1)
+
+    normals = torch.zeros_like(vertices)
+    normals.index_add_(0, faces[:, 0], face_normals)
+    normals.index_add_(0, faces[:, 1], face_normals)
+    normals.index_add_(0, faces[:, 2], face_normals)
+    return normals / normals.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+
+
+def so3_exp(axis_angle: torch.Tensor) -> torch.Tensor:
+    """Differentiable Rodrigues map from axis-angle ``(3,)`` to SO(3) ``(3, 3)``.
+
+    Uses a 2nd-order Taylor expansion near ``theta == 0`` to keep gradients
+    finite and well-conditioned at the identity rotation.
+    """
+    theta2 = (axis_angle * axis_angle).sum()
+    theta = torch.sqrt(theta2 + 1e-12)
+    small = theta2 < 1e-6
+
+    coeff_a = torch.where(small, 1.0 - theta2 / 6.0, torch.sin(theta) / theta)
+    coeff_b = torch.where(small, 0.5 - theta2 / 24.0, (1.0 - torch.cos(theta)) / (theta2 + 1e-12))
+
+    zero = axis_angle.new_zeros(())
+    skew = torch.stack([
+        torch.stack([zero, -axis_angle[2], axis_angle[1]]),
+        torch.stack([axis_angle[2], zero, -axis_angle[0]]),
+        torch.stack([-axis_angle[1], axis_angle[0], zero]),
+    ])
+    eye = torch.eye(3, dtype=axis_angle.dtype, device=axis_angle.device)
+    return eye + coeff_a * skew + coeff_b * (skew @ skew)
