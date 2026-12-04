@@ -1,6 +1,12 @@
 # smirk-gnm
 
-Adaptation of the [SMIRK](https://github.com/georgeretsi/smirk) 3D face reconstruction pipeline to use Google's [GNM](https://github.com/google/gnm) parametric head model as a standalone replacement for FLAME while keeping SMIRK's neural image-to-image translator (`SmirkGenerator`) frozen.
+Adaptation of the [SMIRK](https://github.com/georgeretsi/smirk) 3D face reconstruction pipeline to use Google's [GNM](https://github.com/google/GNM) parametric head model as a standalone replacement for [FLAME](https://flame.is.tue.mpg.de/) while keeping SMIRK's neural image-to-image translator (`SmirkGenerator`) frozen.
+
+## Background & Upstream Models
+
+- **SMIRK** (*3D Facial Expressions through Analysis-by-Neural-Synthesis*, Retsinas et al., CVPR 2024 — [arXiv:2404.04104](https://arxiv.org/abs/2404.04104), [CVPR Poster](https://cvpr.thecvf.com/virtual/2024/poster/31174), [Code](https://github.com/georgeretsi/smirk)): Replaces traditional differentiable RGB rendering supervision with a neural image-to-image translator (`SmirkGenerator`) that reconstructs a face from a monochrome rendered 3D mesh plus sparsely sampled input pixels, paired with an augmented expression-cycle consistency pass.
+- **FLAME** (*Learning a model of facial shape and expression from 4D scans*, Li et al., SIGGRAPH Asia 2017 — [Paper PDF](https://download.is.tue.mpg.de/flame/flame_paper.pdf), [Project & Assets](https://flame.is.tue.mpg.de/)): SMIRK's default 3D head model (`5,023` vertices, `4` articulated joints) combining linear shape and expression blendshapes with linear blend skinning (LBS).
+- **GNM Head** (*GNM Head: A Generative aNthropometric Model of the human head*, Ploumpis et al., 2026 — [Code](https://github.com/google/GNM), [Model Docs](https://github.com/google/GNM/blob/main/gnm/shape/README.md)): Apache 2.0 statistical 3D head model (`17,821` vertices, `35,324` triangles, `253` identity / `383` expression / `4` joints, including eyes, teeth, and tongue) with multi-framework backends (`PyTorch`, `JAX`, `NumPy`, `TensorFlow`).
 
 ## Problem Statement & Architecture
 
