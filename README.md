@@ -26,23 +26,29 @@ smirk-gnm/
 ├── src/smirk_gnm/        # Core modules (env.py, geometry.py, gnm_encoder.py, gnm_renderer.py, heatmap.py)
 ├── scripts/              # CLI entrypoints (fit_single.py, make_diff_heatmap.py, smoke checks)
 ├── tests/                # Unit tests (test_env.py, test_geometry.py, test_heatmap.py)
-├── configs/              # Environment path template (env.example)
+├── configs/              # Path template and environment specs (baseline server + modern local)
+├── patches/              # Upstream SMIRK patch for modern/Mac local runs only
 ├── docs/results/         # Curated milestone figures and summary.json files
 ├── pyproject.toml
 └── .gitignore
 ```
 
-## Dependencies
+## Environments and Dependencies
+
+The same codebase runs on two supported environment profiles:
+
+1. **Baseline SMIRK (Server GPU, primary):** Unmodified upstream SMIRK (`c7de404c4389`) with its baseline PyTorch/CUDA environment. Used for project training and inference. See `configs/env_baseline_server.md`.
+2. **Modern / Local (Mac and latest infra, optional):** Python 3.14, PyTorch 2.12, and NumPy 2.5 for local development and sanity checks, using `patches/smirk_working_tree.patch`. See `configs/env_modern_local.md`.
 
 Upstream repositories, model weights, and datasets are kept outside this repository. Verified base revisions:
 
 | Component | Repository | Tested Commit | Notes |
 | :--- | :--- | :--- | :--- |
-| SMIRK | `https://github.com/georgeretsi/smirk.git` | `c7de404c4389` | Unmodified upstream baseline SMIRK environment |
+| SMIRK | `https://github.com/georgeretsi/smirk.git` | `c7de404c4389` | Unmodified on server, or patched via `patches/smirk_working_tree.patch` for modern/Mac |
 | GNM | `https://github.com/google/gnm.git` | `846ab76b95d1` | PyTorch backend (`gnm.shape.gnm_pytorch`) |
-| PyTorch3D | `https://github.com/facebookresearch/pytorch3d.git` | `8698dfb41d95` | Built against baseline SMIRK PyTorch/CUDA stack |
+| PyTorch3D | `https://github.com/facebookresearch/pytorch3d.git` | `8698dfb41d95` | Baseline CUDA build on server, or source build on macOS |
 
-Required local assets (untracked): `trained_models/SMIRK_em1.pt`, `assets/FLAME2020/generic_model.pkl`, `assets/face_landmarker.task`, and `gnm_head.npz`.
+Required local assets (untracked): `SMIRK_em1.pt`, FLAME 2020 model (`generic_model.pkl` on baseline, `generic_model_numpy.pkl` on modern/Mac), `assets/face_landmarker.task`, and `gnm_head.npz`.
 
 ## Usage
 
@@ -88,6 +94,7 @@ These metrics are single-image overfit diagnostics verifying renderer and transl
 
 ## Releases
 
+- **`v0.2.2`**: Added dual environment specifications (`configs/env_baseline_server.md` for unmodified baseline SMIRK GPU training and inference, and `configs/env_modern_local.md` with `patches/smirk_working_tree.patch` for modern/Mac local development).
 - **`v0.2.1`**: Aligned codebase with unmodified upstream baseline SMIRK for server GPU runs. Removed the Mac-only `patches/smirk_working_tree.patch`, switched defaults to baseline `trained_models/SMIRK_em1.pt`, `assets/FLAME2020/generic_model.pkl`, and `datasets.base_dataset.create_mask` (with local fallbacks), added `--device` GPU rendering support in `fit_single.py`, and made `torch.load` compatible across PyTorch 1.x and 2.x.
 - **`v0.2.0`**: Behavior-preserving clean-code refactor across `src/smirk_gnm/` and `scripts/`. Added shared neutral-camera and skin-mask helpers in `gnm_renderer.py`, extracted pure-stdlib PNG and heatmap logic into `heatmap.py`, decomposed `fit_single.py` and diagnostic scripts into smaller typed helpers with explicit validation, and added `tests/test_heatmap.py` (byte-identical heatmap output verified).
 - **`v0.1-phase1-hockey-mask`** (`9846b9c`): Initial repository release establishing standalone GNM `hockey_mask` fitting (`fit_single.py`), 6x error visualization (`make_diff_heatmap.py`), the `GNMEncoder` and `GNMRenderer` scaffold, and Phase 1 compatibility benchmarks (`0.962` to `0.969` silhouette IoU, `0.0092` to `0.0133` face MAE vs. FLAME).
