@@ -1,9 +1,11 @@
-"""FLAME-to-GNM fitting v2: normal-aligned, point-to-plane, coarse-to-fine 170-dim identity,
-alignment refinement, lip-contact clamping, and optional differentiable render refinement.
+"""Single-image FLAME-to-GNM fitting with normal-aligned surface loss and render refinement.
 
-Preserves original fit_pipeline.py and outputs/pipeline untouched (default output: outputs/pipeline_v2).
+Fits GNM identity, expression, and alignment parameters to match a FLAME mesh
+and its SMIRK render, then evaluates the rendered GNM mesh through the frozen
+SMIRK image-to-image translator.
 """
-from pathlib import Path
+from __future__ import annotations
+
 import argparse
 import copy
 import hashlib
@@ -11,13 +13,18 @@ import json
 import os
 import sys
 import time
+import traceback
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import cv2
 import numpy as np
 import torch
-import cv2
 import trimesh
+from PIL import Image, ImageDraw
 from scipy.spatial import cKDTree
 from skimage.transform import estimate_transform, warp
-from PIL import Image, ImageDraw
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / 'src'))
@@ -26,58 +33,208 @@ from smirk_gnm.env import git_metadata, resolve_project_paths
 from smirk_gnm.geometry import (
     compute_vertex_normals,
     contact_targets as apply_lip_contact,
-    error_stats as stats,
+    error_stats,
     similarity,
     so3_exp,
 )
+from smirk_gnm.gnm_renderer import SMIRK_ALBEDO_GRAY, SMIRK_IMAGE_SIZE, build_skin_exterior_mask
+
+# Landmark index groups in the standard 68-point facial topology.
+ANCHOR_LANDMARKS = [27, 30, 36, 39, 42, 45, 48, 54]
+HELD_OUT_LANDMARKS = [20, 24, 28, 32, 40, 44, 50, 56, 62, 66]
+EXPRESSION_PREFIXES = ('left_eye_region_', 'right_eye_region_', 'lower_face_region_')
+EYE_LIP_UPPER_IDS = [37, 38, 43, 44, 61, 62, 63]
+EYE_LIP_LOWER_IDS = [41, 40, 47, 46, 67, 66, 65]
+OUTER_LIP_IDS = list(range(48, 60))
+OUTER_LIP_NEXT_IDS = OUTER_LIP_IDS[1:] + OUTER_LIP_IDS[:1]
+FLAME_PARAM_DIMS = (
+    ('shape_params', 300),
+    ('expression_params', 50),
+    ('pose_params', 3),
+    ('jaw_params', 3),
+    ('eyelid_params', 2),
+)
 
 
-def array(t):
-    return t.detach().cpu().numpy()
+@dataclass
+class FlameTargets:
+    """Neutral, canonical, and posed FLAME geometry plus rigid global pose."""
+
+    posed_output: Dict[str, torch.Tensor]
+    neutral_vertices: np.ndarray
+    canonical_vertices: np.ndarray
+    posed_vertices: np.ndarray
+    neutral_landmarks_raw: torch.Tensor
+    neutral_landmarks: torch.Tensor
+    canonical_landmarks: torch.Tensor
+    pose_rotation: np.ndarray
+    pose_translation: np.ndarray
+    lip_contact_changes: List[Dict[str, float]]
 
 
-def tensor(a):
-    return torch.as_tensor(a, dtype=torch.float32)
+@dataclass
+class SurfaceSelection:
+    """Subsampled facial and perioral vertex indices shared between FLAME and GNM."""
+
+    flame_face_ids: np.ndarray
+    gnm_face_ids: np.ndarray
+    flame_mouth_ids: np.ndarray
+    gnm_mouth_ids: np.ndarray
 
 
-def write_json(path, obj):
-    path.write_text(json.dumps(obj, indent=2) + '\n')
+@dataclass
+class CorrespondencePairs:
+    """Bidirectional nearest-neighbor vertex index pairs passing distance and normal gates."""
+
+    forward_target_ids: np.ndarray
+    forward_keep: np.ndarray
+    reverse_source_ids: np.ndarray
+    reverse_keep: np.ndarray
 
 
-def load_params(path):
+def to_numpy(tensor: torch.Tensor) -> np.ndarray:
+    return tensor.detach().cpu().numpy()
+
+
+def to_float_tensor(values: Any) -> torch.Tensor:
+    return torch.as_tensor(values, dtype=torch.float32)
+
+
+def write_json(path: Path, payload: Any) -> None:
+    path.write_text(json.dumps(payload, indent=2) + '\n')
+
+
+def load_flame_params(path: Path) -> Dict[str, torch.Tensor]:
     data = np.load(path)
-    params = {}
-    for k, n in [('shape_params', 300), ('expression_params', 50), ('pose_params', 3),
-                 ('jaw_params', 3), ('eyelid_params', 2)]:
-        a = np.asarray(data[k], dtype=np.float32)
-        if a.shape == (n,):
-            a = a[None]
-        if a.shape != (1, n) or not np.isfinite(a).all():
-            raise ValueError(f'{k}: expected finite (1,{n}), got {a.shape}')
-        params[k] = tensor(a)
+    params: Dict[str, torch.Tensor] = {}
+    for key, expected_dim in FLAME_PARAM_DIMS:
+        arr = np.asarray(data[key], dtype=np.float32)
+        if arr.shape == (expected_dim,):
+            arr = arr[None]
+        if arr.shape != (1, expected_dim) or not np.isfinite(arr).all():
+            raise ValueError(f'{key}: expected finite (1,{expected_dim}), got {arr.shape}')
+        params[key] = to_float_tensor(arr)
     if 'cam' in data:
-        params['cam'] = tensor(np.asarray(data['cam']).reshape(1, 3))
+        params['cam'] = to_float_tensor(np.asarray(data['cam']).reshape(1, 3))
     return params
 
 
+def match_bidirectional_surface(
+    gnm_vertices: np.ndarray,
+    gnm_normals: np.ndarray,
+    target_vertices: np.ndarray,
+    target_normals: np.ndarray,
+    max_quantile: float,
+    max_distance: float,
+    min_normal_dot: float,
+    allow_normal_fallback: bool = True,
+) -> CorrespondencePairs:
+    """Compute gated bidirectional nearest-neighbor correspondences between two point sets."""
+    dist_fwd, idx_fwd = cKDTree(target_vertices).query(gnm_vertices)
+    dist_rev, idx_rev = cKDTree(gnm_vertices).query(target_vertices)
+
+    dot_fwd = (gnm_normals * target_normals[idx_fwd]).sum(axis=-1)
+    dot_rev = (gnm_normals[idx_rev] * target_normals).sum(axis=-1)
+
+    dist_ok_fwd = dist_fwd <= min(np.quantile(dist_fwd, max_quantile), max_distance)
+    dist_ok_rev = dist_rev <= min(np.quantile(dist_rev, max_quantile), max_distance)
+
+    keep_fwd = np.flatnonzero(dist_ok_fwd & (dot_fwd >= min_normal_dot))
+    keep_rev = np.flatnonzero(dist_ok_rev & (dot_rev >= min_normal_dot))
+
+    if allow_normal_fallback and min(len(keep_fwd), len(keep_rev)) < 30:
+        keep_fwd = np.flatnonzero(dist_ok_fwd)
+        keep_rev = np.flatnonzero(dist_ok_rev)
+
+    return CorrespondencePairs(
+        forward_target_ids=idx_fwd,
+        forward_keep=keep_fwd,
+        reverse_source_ids=idx_rev,
+        reverse_keep=keep_rev,
+    )
+
+
+def bidirectional_surface_and_normal_loss(
+    gnm_vertices: torch.Tensor,
+    gnm_normals: torch.Tensor,
+    gnm_indices: np.ndarray,
+    target_points: torch.Tensor,
+    target_normals: torch.Tensor,
+    pairs: CorrespondencePairs,
+    scale_norm: torch.Tensor,
+    p2plane_weight: float,
+    p2point_weight: float,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Compute symmetric point-to-plane, point-to-point, and normal-cosine losses."""
+    kf = pairs.forward_keep
+    jf = pairs.forward_target_ids
+    kr = pairs.reverse_keep
+    jr = pairs.reverse_source_ids
+
+    diff_fwd = (gnm_vertices[gnm_indices[kf]] - target_points[jf[kf]]) / scale_norm
+    norm_target_fwd = target_normals[jf[kf]]
+    p2plane_fwd = (diff_fwd * norm_target_fwd).sum(dim=-1).square().mean()
+    p2point_fwd = diff_fwd.square().sum(dim=-1).mean()
+    normal_fwd = (1.0 - (gnm_normals[gnm_indices[kf]] * norm_target_fwd).sum(dim=-1).clamp(-1.0, 1.0)).mean()
+
+    diff_rev = (gnm_vertices[gnm_indices[jr[kr]]] - target_points[kr]) / scale_norm
+    norm_target_rev = target_normals[kr]
+    p2plane_rev = (diff_rev * norm_target_rev).sum(dim=-1).square().mean()
+    p2point_rev = diff_rev.square().sum(dim=-1).mean()
+    normal_rev = (1.0 - (gnm_normals[gnm_indices[jr[kr]]] * norm_target_rev).sum(dim=-1).clamp(-1.0, 1.0)).mean()
+
+    surface_loss = 0.5 * (
+        p2plane_weight * (p2plane_fwd + p2plane_rev)
+        + p2point_weight * (p2point_fwd + p2point_rev)
+    )
+    normal_loss = 0.5 * (normal_fwd + normal_rev)
+    return surface_loss, normal_loss
+
+
+def compute_surface_distance_stats(
+    gnm_vertices: np.ndarray,
+    target_vertices: np.ndarray,
+    flame_indices: np.ndarray,
+    gnm_indices: np.ndarray,
+    gnm_normals: Optional[np.ndarray] = None,
+    target_normals: Optional[np.ndarray] = None,
+) -> Dict[str, float]:
+    """Report symmetric nearest-vertex distances and unsigned normal angles."""
+    dist_g2f, idx_g2f = cKDTree(target_vertices[flame_indices]).query(gnm_vertices[gnm_indices])
+    dist_f2g, idx_f2g = cKDTree(gnm_vertices[gnm_indices]).query(target_vertices[flame_indices])
+    result = {
+        'mean_nearest_vertex': float((dist_g2f.mean() + dist_f2g.mean()) / 2.0),
+        'rms_nearest_vertex': float(np.sqrt((np.mean(dist_g2f * dist_g2f) + np.mean(dist_f2g * dist_f2g)) / 2.0)),
+    }
+    if gnm_normals is not None and target_normals is not None:
+        cos_g2f = np.abs((gnm_normals[gnm_indices] * target_normals[flame_indices[idx_g2f]]).sum(axis=-1)).clip(0.0, 1.0)
+        cos_f2g = np.abs((gnm_normals[gnm_indices[idx_f2g]] * target_normals[flame_indices]).sum(axis=-1)).clip(0.0, 1.0)
+        angles_deg = np.degrees(np.arccos(np.concatenate([cos_g2f, cos_f2g])))
+        result['mean_unsigned_normal_angle_deg'] = float(angles_deg.mean())
+    return result
+
+
 class FitterV2:
+    """Two-stage FLAME-to-GNM geometric fitter (coarse-to-fine identity, then expression)."""
+
     def __init__(
         self,
-        flame,
-        gnm,
-        identity_steps=300,
-        expression_steps=350,
-        head_dims=170,
-        normal_weight=0.15,
-        normal_min_dot=0.5,
-        p2plane_weight=1.0,
-        p2point_weight=0.15,
-        tail_prior_mult=4.0,
-        refine_alignment=True,
-        use_lip_contact=True,
-        expression_detail=True,
-    ):
-        self.flame, self.gnm = flame, gnm
+        flame: object,
+        gnm: object,
+        identity_steps: int = 300,
+        expression_steps: int = 350,
+        head_dims: int = 170,
+        normal_weight: float = 0.15,
+        normal_min_dot: float = 0.5,
+        p2plane_weight: float = 1.0,
+        p2point_weight: float = 0.15,
+        tail_prior_mult: float = 4.0,
+        refine_alignment: bool = True,
+        use_lip_contact: bool = True,
+        expression_detail: bool = True,
+    ) -> None:
+        self.flame = flame
+        self.gnm = gnm
         self.identity_steps = identity_steps
         self.expression_steps = expression_steps
         self.normal_weight = normal_weight
@@ -89,703 +246,926 @@ class FitterV2:
         self.use_lip_contact = use_lip_contact
         self.expression_detail = expression_detail
 
-        all_head = [i for i, n in enumerate(gnm.identity_names) if n.startswith('head_')]
+        all_head = [idx for idx, name in enumerate(gnm.identity_names) if name.startswith('head_')]
         self.head_dims = min(head_dims, len(all_head))
         self.coarse_dims = min(80, self.head_dims)
         self.fine_dims = max(0, self.head_dims - self.coarse_dims)
-        self.head = torch.tensor(all_head[:self.head_dims], dtype=torch.long)
-        self.expr = torch.tensor([
-            i for i, n in enumerate(gnm.expression_names)
-            if n.startswith(('left_eye_region_', 'right_eye_region_', 'lower_face_region_'))
-        ], dtype=torch.long)
-        self.held = [20, 24, 28, 32, 40, 44, 50, 56, 62, 66]
-        self.fit = [i for i in range(17, 68) if i not in self.held]
-        self.mouth = [i for i in self.fit if i >= 48]
+        self.head_indices = torch.tensor(all_head[:self.head_dims], dtype=torch.long)
+        self.expr_indices = torch.tensor(
+            [idx for idx, name in enumerate(gnm.expression_names) if name.startswith(EXPRESSION_PREFIXES)],
+            dtype=torch.long,
+        )
+        self.held_landmarks = list(HELD_OUT_LANDMARKS)
+        self.fit_landmarks = [idx for idx in range(17, 68) if idx not in self.held_landmarks]
+        self.mouth_fit_landmarks = [idx for idx in self.fit_landmarks if idx >= 48]
 
-        self.skin = gnm.vertex_group('skin_exterior') > 0.5
-        for name in ['mouth_sock', 'tongue', 'gums', 'teeth', 'eyes', 'ears']:
-            self.skin &= gnm.vertex_group(name) < 0.5
+        self.skin_mask = build_skin_exterior_mask(gnm, exclude_eyes=True, exclude_ears=True)
         self.flame_faces = torch.as_tensor(flame.faces_tensor, dtype=torch.long)
         self.gnm_faces = torch.as_tensor(gnm.triangles, dtype=torch.long)
 
-    def run(self, params, out, initial_neutral=None):
-        out.mkdir(parents=True, exist_ok=True)
-        start = time.perf_counter()
+    def _extract_flame_targets(self, params: Dict[str, torch.Tensor]) -> FlameTargets:
+        """Evaluate FLAME in neutral, canonical, and posed configurations and recover rigid pose."""
+        neutral = {key: val.clone() for key, val in params.items()}
+        for key in ('expression_params', 'jaw_params', 'eyelid_params', 'pose_params'):
+            neutral[key].zero_()
 
-        neutral = {k: v.clone() for k, v in params.items()}
-        for k in ['expression_params', 'jaw_params', 'eyelid_params', 'pose_params']:
-            neutral[k].zero_()
-        canonical = {k: v.clone() for k, v in params.items()}
+        canonical = {key: val.clone() for key, val in params.items()}
         canonical['pose_params'].zero_()
 
-        # Recover rigid global pose with eyelids disabled (SMIRK applies eyelid offsets post-skinning).
-        clean_canonical = {k: v.clone() for k, v in canonical.items()}
+        # Recover rigid global pose with eyelids zeroed (SMIRK applies eyelid offsets post-skinning).
+        clean_canonical = {key: val.clone() for key, val in canonical.items()}
         clean_canonical['eyelid_params'].zero_()
-        clean_posed = {k: v.clone() for k, v in params.items()}
+        clean_posed = {key: val.clone() for key, val in params.items()}
         clean_posed['eyelid_params'].zero_()
 
         with torch.no_grad():
-            f0 = self.flame(neutral)
-            fp = self.flame(params)
-            cc = self.flame(clean_canonical)
-            cp = self.flame(clean_posed)
+            neutral_out = self.flame(neutral)
+            posed_out = self.flame(params)
+            clean_canon_out = self.flame(clean_canonical)
+            clean_posed_out = self.flame(clean_posed)
 
-        _, pr, pt = similarity(array(cc['vertices'])[0], array(cp['vertices'])[0], False)
-        rigid_check = float(np.max(np.linalg.norm(
-            array(cc['vertices'])[0] @ pr.T + pt - array(cp['vertices'])[0], axis=1)))
-        if rigid_check > 1e-5:
-            raise RuntimeError(f'Unexpected nonrigid clean pose: {rigid_check}')
+        clean_canon_verts = to_numpy(clean_canon_out['vertices'])[0]
+        clean_posed_verts = to_numpy(clean_posed_out['vertices'])[0]
+        _, pose_rot, pose_trans = similarity(clean_canon_verts, clean_posed_verts, scaling=False)
+        rigid_residual = float(np.max(np.linalg.norm(clean_canon_verts @ pose_rot.T + pose_trans - clean_posed_verts, axis=1)))
+        if rigid_residual > 1e-5:
+            raise RuntimeError(f'Unexpected nonrigid clean pose: {rigid_residual}')
 
-        fl0_raw = array(f0['landmarks_fan_3d'][0])
-        lip_changes = []
+        neutral_lm_raw = to_numpy(neutral_out['landmarks_fan_3d'][0])
         if self.use_lip_contact:
-            fl0_adj, lip_changes = apply_lip_contact(fl0_raw)
-            fl0 = tensor(fl0_adj)
+            neutral_lm_adj, lip_changes = apply_lip_contact(neutral_lm_raw)
         else:
-            fl0 = tensor(fl0_raw)
-        fl0_raw_t = tensor(fl0_raw)
-        fl1 = tensor((array(fp['landmarks_fan_3d'])[0] - pt) @ pr)
-        fv0 = array(f0['vertices'])[0]
-        fvp = array(fp['vertices'])[0]
-        fv1 = (fvp - pt) @ pr
+            neutral_lm_adj, lip_changes = neutral_lm_raw, []
+
+        posed_verts = to_numpy(posed_out['vertices'])[0]
+        canonical_verts = (posed_verts - pose_trans) @ pose_rot
+        canonical_lm = (to_numpy(posed_out['landmarks_fan_3d'])[0] - pose_trans) @ pose_rot
+
+        return FlameTargets(
+            posed_output=posed_out,
+            neutral_vertices=to_numpy(neutral_out['vertices'])[0],
+            canonical_vertices=canonical_verts,
+            posed_vertices=posed_verts,
+            neutral_landmarks_raw=to_float_tensor(neutral_lm_raw),
+            neutral_landmarks=to_float_tensor(neutral_lm_adj),
+            canonical_landmarks=to_float_tensor(canonical_lm),
+            pose_rotation=pose_rot,
+            pose_translation=pose_trans,
+            lip_contact_changes=lip_changes,
+        )
+
+    def _select_surface_indices(
+        self,
+        neutral_landmarks: np.ndarray,
+        initial_gnm_landmarks: np.ndarray,
+        flame_neutral_verts: np.ndarray,
+        gnm_initial_verts: np.ndarray,
+    ) -> SurfaceSelection:
+        """Select subsampled facial skin and perioral vertices for surface alignment."""
+        xlim = 0.9 * max(abs(neutral_landmarks[0, 0]), abs(neutral_landmarks[16, 0]))
+        y_low = neutral_landmarks[8, 1]
+        y_high = neutral_landmarks[17:27, 1].max() + 0.03
+        z_low = neutral_landmarks[[36, 39, 42, 45], 2].mean() - 0.015
+
+        excluded_boxes = []
+        for feature_ids in (list(range(36, 42)), list(range(42, 48)), list(range(48, 68))):
+            pts = np.concatenate([neutral_landmarks[feature_ids, :2], initial_gnm_landmarks[feature_ids, :2]])
+            excluded_boxes.append((pts.min(axis=0) - 0.004, pts.max(axis=0) + 0.004))
+
+        def crop_face(verts: np.ndarray) -> np.ndarray:
+            mask = (
+                (np.abs(verts[:, 0]) < xlim)
+                & (verts[:, 1] > y_low)
+                & (verts[:, 1] < y_high)
+                & (verts[:, 2] > z_low)
+            )
+            for box_low, box_high in excluded_boxes:
+                mask &= ~np.all((verts[:, :2] >= box_low) & (verts[:, :2] <= box_high), axis=1)
+            return mask
+
+        mouth_pts = np.concatenate([neutral_landmarks[48:68, :2], initial_gnm_landmarks[48:68, :2]])
+        mouth_low = mouth_pts.min(axis=0) - np.array([0.012, 0.018])
+        mouth_high = mouth_pts.max(axis=0) + np.array([0.012, 0.008])
+
+        def crop_mouth(verts: np.ndarray) -> np.ndarray:
+            return np.all((verts[:, :2] >= mouth_low) & (verts[:, :2] <= mouth_high), axis=1) & (verts[:, 2] > z_low)
+
+        rng = np.random.default_rng(42)
+        flame_face_ids = np.flatnonzero(crop_face(flame_neutral_verts))
+        gnm_face_ids = np.flatnonzero(crop_face(gnm_initial_verts) & self.skin_mask)
+        if min(len(flame_face_ids), len(gnm_face_ids)) < 100:
+            raise ValueError('Insufficient shared facial points')
+        flame_face_ids = np.sort(rng.choice(flame_face_ids, min(1000, len(flame_face_ids)), replace=False))
+        gnm_face_ids = np.sort(rng.choice(gnm_face_ids, min(1000, len(gnm_face_ids)), replace=False))
+
+        flame_mouth_ids = np.flatnonzero(crop_mouth(flame_neutral_verts))
+        gnm_mouth_ids = np.flatnonzero(crop_mouth(gnm_initial_verts) & self.skin_mask)
+        if min(len(flame_mouth_ids), len(gnm_mouth_ids)) >= 30:
+            flame_mouth_ids = np.sort(rng.choice(flame_mouth_ids, min(400, len(flame_mouth_ids)), replace=False))
+            gnm_mouth_ids = np.sort(rng.choice(gnm_mouth_ids, min(400, len(gnm_mouth_ids)), replace=False))
+        else:
+            flame_mouth_ids = np.array([], dtype=int)
+            gnm_mouth_ids = np.array([], dtype=int)
+
+        return SurfaceSelection(
+            flame_face_ids=flame_face_ids,
+            gnm_face_ids=gnm_face_ids,
+            flame_mouth_ids=flame_mouth_ids,
+            gnm_mouth_ids=gnm_mouth_ids,
+        )
+
+    def _compute_expression_loss(
+        self,
+        landmarks: torch.Tensor,
+        target_landmarks: torch.Tensor,
+        reference_landmarks: torch.Tensor,
+        neutral_landmarks_raw: torch.Tensor,
+        canonical_landmarks: torch.Tensor,
+        scale_norm: torch.Tensor,
+        expression: torch.Tensor,
+        absolute_loss: torch.Tensor,
+        surface_loss: torch.Tensor,
+        normal_loss: torch.Tensor,
+        mouth_surface_loss: torch.Tensor,
+        mouth_normal_loss: torch.Tensor,
+    ) -> torch.Tensor:
+        """Combine motion, absolute, eye/lip detail, surface, and prior terms for Stage 2."""
+        motion_delta = (landmarks - reference_landmarks) - (canonical_landmarks - neutral_landmarks_raw)
+        motion_loss = (motion_delta[self.fit_landmarks] / scale_norm).square().sum(dim=-1).mean()
+        reg_loss = (0.001 / 150.0) * expression.square().sum()
+
+        if self.expression_detail:
+            eyes_loss = ((landmarks[36:48] - target_landmarks[36:48]) / scale_norm).square().sum(dim=-1).mean()
+            lips_loss = ((landmarks[48:68] - target_landmarks[48:68]) / scale_norm).square().sum(dim=-1).mean()
+            pred_gaps = landmarks[EYE_LIP_UPPER_IDS] - landmarks[EYE_LIP_LOWER_IDS]
+            target_gaps = target_landmarks[EYE_LIP_UPPER_IDS] - target_landmarks[EYE_LIP_LOWER_IDS]
+            gaps_loss = ((pred_gaps - target_gaps) / scale_norm).square().sum(dim=-1).mean()
+            pred_edges = landmarks[OUTER_LIP_NEXT_IDS] - landmarks[OUTER_LIP_IDS]
+            target_edges = target_landmarks[OUTER_LIP_NEXT_IDS] - target_landmarks[OUTER_LIP_IDS]
+            lip_edges_loss = ((pred_edges - target_edges) / scale_norm).square().sum(dim=-1).mean()
+            return (
+                0.25 * motion_loss
+                + 0.5 * absolute_loss
+                + 3.0 * eyes_loss
+                + 4.0 * lips_loss
+                + 3.0 * gaps_loss
+                + 3.0 * lip_edges_loss
+                + 0.25 * surface_loss
+                + self.normal_weight * normal_loss
+                + 0.5 * mouth_surface_loss
+                + 0.3 * mouth_normal_loss
+                + reg_loss
+            )
+
+        mouth_loss = ((landmarks[self.mouth_fit_landmarks] - target_landmarks[self.mouth_fit_landmarks]) / scale_norm).square().sum(dim=-1).mean()
+        return (
+            motion_loss
+            + 0.5 * absolute_loss
+            + mouth_loss
+            + 0.25 * surface_loss
+            + self.normal_weight * normal_loss
+            + 0.5 * mouth_surface_loss
+            + 0.3 * mouth_normal_loss
+            + reg_loss
+        )
+
+    def run(
+        self,
+        params: Dict[str, torch.Tensor],
+        output_dir: Path,
+        initial_neutral: Optional[Path] = None,
+    ) -> Dict[str, Any]:
+        """Fit GNM identity, alignment, and expression to FLAME parameters and export results."""
+        output_dir.mkdir(parents=True, exist_ok=True)
+        start_time = time.perf_counter()
+
+        targets = self._extract_flame_targets(params)
 
         identity_coarse = torch.nn.Parameter(torch.zeros(self.coarse_dims))
         identity_fine = torch.nn.Parameter(torch.zeros(self.fine_dims))
-        expression = torch.nn.Parameter(torch.zeros(len(self.expr)))
+        expression = torch.nn.Parameter(torch.zeros(len(self.expr_indices)))
         rotations = torch.zeros(1, self.gnm.num_joints, 3)
         translation = torch.zeros(1, 3)
 
         seed = None
         if initial_neutral is not None:
             seed = np.load(initial_neutral)
-            if not np.allclose(seed['expression'], 0) or not np.allclose(seed['rotations'], 0) or not np.allclose(seed['translation'], 0):
-                raise ValueError('Refined neutral initialization must have zero expression/joint rotation/translation')
+            if (
+                not np.allclose(seed['expression'], 0)
+                or not np.allclose(seed['rotations'], 0)
+                or not np.allclose(seed['translation'], 0)
+            ):
+                raise ValueError('Refined neutral initialization must have zero expression, rotation, and translation')
             with torch.no_grad():
-                init_vec = tensor(seed['identity'][0, array(self.head)])
+                init_vec = to_float_tensor(seed['identity'][0, to_numpy(self.head_indices)])
                 identity_coarse.copy_(init_vec[:self.coarse_dims])
                 if self.fine_dims > 0:
                     identity_fine.copy_(init_vec[self.coarse_dims:])
 
-        def full_identity():
+        def full_identity() -> torch.Tensor:
             return torch.cat([identity_coarse, identity_fine]) if self.fine_dims > 0 else identity_coarse
 
-        def native():
-            ident = torch.zeros(1, self.gnm.identity_dim).index_copy(1, self.head, full_identity()[None])
-            expr = torch.zeros(1, self.gnm.expression_dim).index_copy(1, self.expr, expression[None])
-            v, l = self.gnm.vertices_and_landmarks(
-                self.gnm.LANDMARK_TYPE, identity=ident, expression=expr,
-                rotations=rotations, translation=translation)
-            return ident, expr, v[0], l[0]
+        def eval_native_gnm() -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            ident = torch.zeros(1, self.gnm.identity_dim).index_copy(1, self.head_indices, full_identity()[None])
+            expr = torch.zeros(1, self.gnm.expression_dim).index_copy(1, self.expr_indices, expression[None])
+            verts, landmarks = self.gnm.vertices_and_landmarks(
+                self.gnm.LANDMARK_TYPE,
+                identity=ident,
+                expression=expr,
+                rotations=rotations,
+                translation=translation,
+            )
+            return ident, expr, verts[0], landmarks[0]
 
         with torch.no_grad():
-            _, _, v_init, l_init = native()
+            _, _, _, init_gnm_landmarks = eval_native_gnm()
 
-        anchor_ids = [27, 30, 36, 39, 42, 45, 48, 54]
         if seed is None:
-            s0, r0, t0 = similarity(array(l_init)[anchor_ids], array(fl0)[anchor_ids])
+            base_scale, base_rot, base_trans = similarity(
+                to_numpy(init_gnm_landmarks)[ANCHOR_LANDMARKS],
+                to_numpy(targets.neutral_landmarks)[ANCHOR_LANDMARKS],
+            )
         else:
-            s0, r0, t0 = float(seed['scale']), seed['canonical_rotation'], seed['canonical_translation']
+            base_scale = float(seed['scale'])
+            base_rot = seed['canonical_rotation']
+            base_trans = seed['canonical_translation']
 
-        r0_t, t0_t = tensor(r0), tensor(t0)
+        base_rot_t = to_float_tensor(base_rot)
+        base_trans_t = to_float_tensor(base_trans)
         log_scale = torch.nn.Parameter(torch.zeros(()))
         rot_delta = torch.nn.Parameter(torch.zeros(3))
         trans_delta = torch.nn.Parameter(torch.zeros(3))
 
-        def current_alignment():
-            s_eff = s0 * torch.exp(log_scale.clamp(-0.2, 0.2))
-            r_eff = so3_exp(rot_delta) @ r0_t
-            t_eff = t0_t + trans_delta
-            return s_eff, r_eff, t_eff
+        def current_alignment() -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            eff_scale = base_scale * torch.exp(log_scale.clamp(-0.2, 0.2))
+            eff_rot = so3_exp(rot_delta) @ base_rot_t
+            eff_trans = base_trans_t + trans_delta
+            return eff_scale, eff_rot, eff_trans
 
-        def evaluate():
-            ident, expr, v, l = native()
-            s_eff, r_eff, t_eff = current_alignment()
-            return ident, expr, v, s_eff * (v @ r_eff.T) + t_eff, s_eff * (l @ r_eff.T) + t_eff
+        def eval_aligned_gnm() -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            ident, expr, native_verts, native_lm = eval_native_gnm()
+            eff_scale, eff_rot, eff_trans = current_alignment()
+            aligned_verts = eff_scale * (native_verts @ eff_rot.T) + eff_trans
+            aligned_lm = eff_scale * (native_lm @ eff_rot.T) + eff_trans
+            return ident, expr, native_verts, aligned_verts, aligned_lm
 
         with torch.no_grad():
-            _, _, _, initial_v_t, init_l_t = evaluate()
-        init_l = array(init_l_t).copy()
-        initial_v = array(initial_v_t).copy()
+            _, _, _, initial_verts_t, initial_lm_t = eval_aligned_gnm()
+        initial_lm = to_numpy(initial_lm_t).copy()
+        initial_verts = to_numpy(initial_verts_t).copy()
 
-        norm = torch.linalg.vector_norm(fl0[36] - fl0[45]).detach()
-        if norm < 1e-6:
+        interocular_norm = torch.linalg.vector_norm(
+            targets.neutral_landmarks[36] - targets.neutral_landmarks[45]
+        ).detach()
+        if interocular_norm < 1e-6:
             raise ValueError('Degenerate landmark scale')
 
-        land = array(fl0)
-        xlim = 0.9 * max(abs(land[0, 0]), abs(land[16, 0]))
-        ylo = land[8, 1]
-        yhi = land[17:27, 1].max() + 0.03
-        zlo = land[[36, 39, 42, 45], 2].mean() - 0.015
-        boxes = []
-        for inds in [list(range(36, 42)), list(range(42, 48)), list(range(48, 68))]:
-            ps = np.concatenate([land[inds, :2], init_l[inds, :2]])
-            boxes.append((ps.min(0) - 0.004, ps.max(0) + 0.004))
-
-        def crop(v):
-            mask = (abs(v[:, 0]) < xlim) & (v[:, 1] > ylo) & (v[:, 1] < yhi) & (v[:, 2] > zlo)
-            for low, high in boxes:
-                mask &= ~np.all((v[:, :2] >= low) & (v[:, :2] <= high), axis=1)
-            return mask
-
-        # Perioral exterior region (lips + philtrum + chin pout) for Stage 2 surface/normal fit
-        mouth_ps = np.concatenate([land[48:68, :2], init_l[48:68, :2]])
-        m_low = mouth_ps.min(0) - np.array([0.012, 0.018])
-        m_high = mouth_ps.max(0) + np.array([0.012, 0.008])
-        def crop_mouth(v):
-            return (np.all((v[:, :2] >= m_low) & (v[:, :2] <= m_high), axis=1) & (v[:, 2] > zlo))
-
-        rng = np.random.default_rng(42)
-        fi = np.flatnonzero(crop(fv0))
-        gi = np.flatnonzero(crop(initial_v) & self.skin)
-        if min(len(fi), len(gi)) < 100:
-            raise ValueError('Insufficient shared facial points')
-        fi = np.sort(rng.choice(fi, min(1000, len(fi)), replace=False))
-        gi = np.sort(rng.choice(gi, min(1000, len(gi)), replace=False))
-
-        fi_m = np.flatnonzero(crop_mouth(fv0))
-        gi_m = np.flatnonzero(crop_mouth(initial_v) & self.skin)
-        if min(len(fi_m), len(gi_m)) >= 30:
-            fi_m = np.sort(rng.choice(fi_m, min(400, len(fi_m)), replace=False))
-            gi_m = np.sort(rng.choice(gi_m, min(400, len(gi_m)), replace=False))
-        else:
-            fi_m, gi_m = np.array([], dtype=int), np.array([], dtype=int)
+        selection = self._select_surface_indices(
+            to_numpy(targets.neutral_landmarks),
+            initial_lm,
+            targets.neutral_vertices,
+            initial_verts,
+        )
 
         prior_weights = torch.ones(self.head_dims)
         if self.fine_dims > 0:
             prior_weights[self.coarse_dims:] = self.tail_prior_mult
 
-        histories = {}
+        histories: Dict[str, List[float]] = {}
 
-        def optimize(stage, steps, param_groups, target_vertices, target_lm, reference_lm=None,
-                     lr_min_ratio=0.1):
-            opt = torch.optim.Adam(param_groups)
+        def run_stage(
+            stage_name: str,
+            steps: int,
+            param_groups: List[Dict[str, Any]],
+            target_vertices_np: np.ndarray,
+            target_landmarks: torch.Tensor,
+            reference_landmarks: Optional[torch.Tensor] = None,
+            lr_min_ratio: float = 0.1,
+        ) -> None:
+            optimizer = torch.optim.Adam(param_groups)
+            min_lr = min(group['lr'] for group in param_groups) * lr_min_ratio
             scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-                opt, T_max=max(1, steps), eta_min=min(g['lr'] for g in param_groups) * lr_min_ratio)
-            target_v_t = tensor(target_vertices)
-            target_points = target_v_t[fi]
-            target_normals_full = compute_vertex_normals(target_v_t, self.flame_faces).detach()
-            target_normals_fi = target_normals_full[fi]
-            target_n_np = array(target_normals_fi)
-            use_mouth_surf = (not stage.startswith('identity')) and len(fi_m) >= 30 and len(gi_m) >= 30
-            if use_mouth_surf:
-                target_m_pts = target_v_t[fi_m]
-                target_m_norm = target_normals_full[fi_m]
-                target_m_n_np = array(target_m_norm)
-            history = []
-            variables = [p for g in param_groups for p in g['params']]
+                optimizer, T_max=max(1, steps), eta_min=min_lr
+            )
+
+            target_verts_t = to_float_tensor(target_vertices_np)
+            target_face_pts = target_verts_t[selection.flame_face_ids]
+            target_normals_all = compute_vertex_normals(target_verts_t, self.flame_faces).detach()
+            target_face_normals = target_normals_all[selection.flame_face_ids]
+            target_face_normals_np = to_numpy(target_face_normals)
+
+            use_mouth_surface = (
+                not stage_name.startswith('identity')
+                and len(selection.flame_mouth_ids) >= 30
+                and len(selection.gnm_mouth_ids) >= 30
+            )
+            if use_mouth_surface:
+                target_mouth_pts = target_verts_t[selection.flame_mouth_ids]
+                target_mouth_normals = target_normals_all[selection.flame_mouth_ids]
+                target_mouth_normals_np = to_numpy(target_mouth_normals)
+
+            variables = [param for group in param_groups for param in group['params']]
+            history: List[float] = []
+            face_pairs: Optional[CorrespondencePairs] = None
+            mouth_pairs: Optional[CorrespondencePairs] = None
 
             for step in range(steps + 1):
-                opt.zero_grad()
-                _, _, _, v, l = evaluate()
-                gnm_normals_full = compute_vertex_normals(v, self.gnm_faces)
+                optimizer.zero_grad()
+                _, _, _, aligned_verts, aligned_lm = eval_aligned_gnm()
+                gnm_normals_all = compute_vertex_normals(aligned_verts, self.gnm_faces)
 
                 if step % 10 == 0:
-                    current = array(v)[gi]
-                    gnm_n_np = array(gnm_normals_full)[gi]
-                    df, jf = cKDTree(target_vertices[fi]).query(current)
-                    dr, jr = cKDTree(current).query(target_vertices[fi])
-
-                    dot_f = (gnm_n_np * target_n_np[jf]).sum(-1)
-                    dot_r = (gnm_n_np[jr] * target_n_np).sum(-1)
-
-                    dist_ok_f = df <= min(np.quantile(df, 0.8), 0.04)
-                    dist_ok_r = dr <= min(np.quantile(dr, 0.8), 0.04)
-
-                    kf = np.flatnonzero(dist_ok_f & (dot_f >= self.normal_min_dot))
-                    kr = np.flatnonzero(dist_ok_r & (dot_r >= self.normal_min_dot))
-                    if min(len(kf), len(kr)) < 30:
-                        kf = np.flatnonzero(dist_ok_f)
-                        kr = np.flatnonzero(dist_ok_r)
-                    if min(len(kf), len(kr)) < 30:
+                    verts_np = to_numpy(aligned_verts)
+                    normals_np = to_numpy(gnm_normals_all)
+                    face_pairs = match_bidirectional_surface(
+                        verts_np[selection.gnm_face_ids],
+                        normals_np[selection.gnm_face_ids],
+                        target_vertices_np[selection.flame_face_ids],
+                        target_face_normals_np,
+                        max_quantile=0.8,
+                        max_distance=0.04,
+                        min_normal_dot=self.normal_min_dot,
+                        allow_normal_fallback=True,
+                    )
+                    if min(len(face_pairs.forward_keep), len(face_pairs.reverse_keep)) < 30:
                         raise ValueError('Too few valid surface pairs')
 
-                    if use_mouth_surf:
-                        cur_m = array(v)[gi_m]
-                        gnm_mn = array(gnm_normals_full)[gi_m]
-                        dmf, jmf = cKDTree(target_vertices[fi_m]).query(cur_m)
-                        dmr, jmr = cKDTree(cur_m).query(target_vertices[fi_m])
-                        dot_mf = (gnm_mn * target_m_n_np[jmf]).sum(-1)
-                        dot_mr = (gnm_mn[jmr] * target_m_n_np).sum(-1)
-                        kmf = np.flatnonzero((dmf <= min(np.quantile(dmf, 0.75), 0.02)) & (dot_mf >= 0.65))
-                        kmr = np.flatnonzero((dmr <= min(np.quantile(dmr, 0.75), 0.02)) & (dot_mr >= 0.65))
+                    if use_mouth_surface:
+                        mouth_pairs = match_bidirectional_surface(
+                            verts_np[selection.gnm_mouth_ids],
+                            normals_np[selection.gnm_mouth_ids],
+                            target_vertices_np[selection.flame_mouth_ids],
+                            target_mouth_normals_np,
+                            max_quantile=0.75,
+                            max_distance=0.02,
+                            min_normal_dot=0.65,
+                            allow_normal_fallback=False,
+                        )
 
-                # Bidirectional point-to-plane + small point-to-point anchor
-                diff_f = (v[gi[kf]] - target_points[jf[kf]]) / norm
-                nf_t = target_normals_fi[jf[kf]]
-                p2plane_f = (diff_f * nf_t).sum(-1).square().mean()
-                p2point_f = diff_f.square().sum(-1).mean()
-                norm_f = (1.0 - (gnm_normals_full[gi[kf]] * nf_t).sum(-1).clamp(-1.0, 1.0)).mean()
-
-                diff_r = (v[gi[jr[kr]]] - target_points[kr]) / norm
-                nr_t = target_normals_fi[kr]
-                p2plane_r = (diff_r * nr_t).sum(-1).square().mean()
-                p2point_r = diff_r.square().sum(-1).mean()
-                norm_r = (1.0 - (gnm_normals_full[gi[jr[kr]]] * nr_t).sum(-1).clamp(-1.0, 1.0)).mean()
-
-                surface = 0.5 * (
-                    self.p2plane_weight * (p2plane_f + p2plane_r)
-                    + self.p2point_weight * (p2point_f + p2point_r)
+                assert face_pairs is not None
+                surface_loss, normal_loss = bidirectional_surface_and_normal_loss(
+                    aligned_verts,
+                    gnm_normals_all,
+                    selection.gnm_face_ids,
+                    target_face_pts,
+                    target_face_normals,
+                    face_pairs,
+                    interocular_norm,
+                    self.p2plane_weight,
+                    self.p2point_weight,
                 )
-                normal_loss = 0.5 * (norm_f + norm_r)
-                absolute = ((l[self.fit] - target_lm[self.fit]) / norm).square().sum(-1).mean()
+                absolute_loss = (
+                    (aligned_lm[self.fit_landmarks] - target_landmarks[self.fit_landmarks]) / interocular_norm
+                ).square().sum(dim=-1).mean()
 
-                if stage.startswith('identity'):
+                if stage_name.startswith('identity'):
                     id_vec = full_identity()
-                    reg = (0.001 / 30.0) * (prior_weights * id_vec.square()).sum()
+                    reg_loss = (0.001 / 30.0) * (prior_weights * id_vec.square()).sum()
                     align_reg = 0.01 * (log_scale.square() + rot_delta.square().sum() + trans_delta.square().sum())
-                    loss = absolute + surface + self.normal_weight * normal_loss + reg + align_reg
+                    loss = absolute_loss + surface_loss + self.normal_weight * normal_loss + reg_loss + align_reg
                 else:
-                    mouth_surf_loss = v.new_zeros(())
-                    mouth_norm_loss = v.new_zeros(())
-                    if use_mouth_surf and min(len(kmf), len(kmr)) >= 15:
-                        dm_f = (v[gi_m[kmf]] - target_m_pts[jmf[kmf]]) / norm
-                        nm_f = target_m_norm[jmf[kmf]]
-                        dm_r = (v[gi_m[jmr[kmr]]] - target_m_pts[kmr]) / norm
-                        nm_r = target_m_norm[kmr]
-                        mouth_surf_loss = 0.5 * (
-                            (dm_f * nm_f).sum(-1).square().mean() + 0.15 * dm_f.square().sum(-1).mean()
-                            + (dm_r * nm_r).sum(-1).square().mean() + 0.15 * dm_r.square().sum(-1).mean()
+                    mouth_surf_loss = aligned_verts.new_zeros(())
+                    mouth_norm_loss = aligned_verts.new_zeros(())
+                    if (
+                        use_mouth_surface
+                        and mouth_pairs is not None
+                        and min(len(mouth_pairs.forward_keep), len(mouth_pairs.reverse_keep)) >= 15
+                    ):
+                        mouth_surf_loss, mouth_norm_loss = bidirectional_surface_and_normal_loss(
+                            aligned_verts,
+                            gnm_normals_all,
+                            selection.gnm_mouth_ids,
+                            target_mouth_pts,
+                            target_mouth_normals,
+                            mouth_pairs,
+                            interocular_norm,
+                            p2plane_weight=1.0,
+                            p2point_weight=0.15,
                         )
-                        mouth_norm_loss = 0.5 * (
-                            (1.0 - (gnm_normals_full[gi_m[kmf]] * nm_f).sum(-1).clamp(-1.0, 1.0)).mean()
-                            + (1.0 - (gnm_normals_full[gi_m[jmr[kmr]]] * nm_r).sum(-1).clamp(-1.0, 1.0)).mean()
-                        )
-                    motion = (((l - reference_lm) - (fl1 - fl0_raw_t))[self.fit] / norm).square().sum(-1).mean()
-                    reg = (0.001 / 150.0) * expression.square().sum()
-                    if self.expression_detail:
-                        eyes = ((l[36:48] - target_lm[36:48]) / norm).square().sum(-1).mean()
-                        lips = ((l[48:68] - target_lm[48:68]) / norm).square().sum(-1).mean()
-                        upper = [37, 38, 43, 44, 61, 62, 63]
-                        lower = [41, 40, 47, 46, 67, 66, 65]
-                        gaps = (((l[upper] - l[lower]) - (target_lm[upper] - target_lm[lower])) / norm).square().sum(-1).mean()
-                        outer = list(range(48, 60))
-                        outer_next = outer[1:] + outer[:1]
-                        lip_edges = (((l[outer_next] - l[outer]) - (target_lm[outer_next] - target_lm[outer])) / norm).square().sum(-1).mean()
-                        loss = (0.25 * motion + 0.5 * absolute + 3.0 * eyes + 4.0 * lips + 3.0 * gaps + 3.0 * lip_edges
-                                + 0.25 * surface + self.normal_weight * normal_loss
-                                + 0.5 * mouth_surf_loss + 0.3 * mouth_norm_loss + reg)
-                    else:
-                        mouth = ((l[self.mouth] - target_lm[self.mouth]) / norm).square().sum(-1).mean()
-                        loss = (motion + 0.5 * absolute + mouth + 0.25 * surface + self.normal_weight * normal_loss
-                                + 0.5 * mouth_surf_loss + 0.3 * mouth_norm_loss + reg)
+                    assert reference_landmarks is not None
+                    loss = self._compute_expression_loss(
+                        aligned_lm,
+                        target_landmarks,
+                        reference_landmarks,
+                        targets.neutral_landmarks_raw,
+                        targets.canonical_landmarks,
+                        interocular_norm,
+                        expression,
+                        absolute_loss,
+                        surface_loss,
+                        normal_loss,
+                        mouth_surf_loss,
+                        mouth_norm_loss,
+                    )
 
                 if not torch.isfinite(loss):
-                    raise RuntimeError('Nonfinite loss')
+                    raise RuntimeError(f'Nonfinite loss in stage {stage_name}')
                 history.append(float(loss.detach()))
                 if step % 100 == 0 or step == steps:
-                    print(f'  {stage} {step}/{steps}: total={history[-1]:.6f} norm={float(normal_loss.detach()):.4f}', flush=True)
+                    print(
+                        f'  {stage_name} {step}/{steps}: '
+                        f'total={history[-1]:.6f} norm={float(normal_loss.detach()):.4f}',
+                        flush=True,
+                    )
                 if step < steps:
                     loss.backward()
-                    if any(p.grad is None or not torch.isfinite(p.grad).all() for p in variables):
-                        raise RuntimeError('Invalid parameter gradient')
+                    if any(param.grad is None or not torch.isfinite(param.grad).all() for param in variables):
+                        raise RuntimeError(f'Invalid parameter gradient in stage {stage_name}')
                     torch.nn.utils.clip_grad_norm_(variables, 5.0)
-                    opt.step()
+                    optimizer.step()
                     scheduler.step()
-            histories[stage] = history
+            histories[stage_name] = history
 
-        # Stage 1: Coarse-to-fine identity + optional alignment refinement
+        # Stage 1: Coarse-to-fine identity plus optional alignment refinement.
         expression.requires_grad_(False)
         if seed is None:
             align_params = [log_scale, rot_delta, trans_delta]
-            for p in align_params:
-                p.requires_grad_(self.refine_alignment)
+            for param in align_params:
+                param.requires_grad_(self.refine_alignment)
 
             if self.fine_dims > 0:
                 coarse_steps = max(1, self.identity_steps // 2)
                 fine_steps = max(1, self.identity_steps - coarse_steps)
                 identity_fine.requires_grad_(False)
-                groups_1a = [{'params': [identity_coarse], 'lr': 0.03}]
+                groups_coarse = [{'params': [identity_coarse], 'lr': 0.03}]
                 if self.refine_alignment:
-                    groups_1a.append({'params': align_params, 'lr': 1e-3})
-                optimize('identity_coarse', coarse_steps, groups_1a, fv0, fl0)
+                    groups_coarse.append({'params': align_params, 'lr': 1e-3})
+                run_stage('identity_coarse', coarse_steps, groups_coarse, targets.neutral_vertices, targets.neutral_landmarks)
 
                 identity_fine.requires_grad_(True)
-                groups_1b = [
+                groups_fine = [
                     {'params': [identity_coarse], 'lr': 0.015},
                     {'params': [identity_fine], 'lr': 0.015},
                 ]
                 if self.refine_alignment:
-                    groups_1b.append({'params': align_params, 'lr': 5e-4})
-                optimize('identity_fine', fine_steps, groups_1b, fv0, fl0)
+                    groups_fine.append({'params': align_params, 'lr': 5e-4})
+                run_stage('identity_fine', fine_steps, groups_fine, targets.neutral_vertices, targets.neutral_landmarks)
             else:
-                groups_1 = [{'params': [identity_coarse], 'lr': 0.03}]
+                groups_id = [{'params': [identity_coarse], 'lr': 0.03}]
                 if self.refine_alignment:
-                    groups_1.append({'params': align_params, 'lr': 1e-3})
-                optimize('identity_coarse', self.identity_steps, groups_1, fv0, fl0)
+                    groups_id.append({'params': align_params, 'lr': 1e-3})
+                run_stage('identity_coarse', self.identity_steps, groups_id, targets.neutral_vertices, targets.neutral_landmarks)
 
-        # Freeze identity and alignment for Stage 2
+        # Stage 2: Freeze identity and alignment, optimize expression.
         identity_coarse.requires_grad_(False)
         identity_fine.requires_grad_(False)
-        for p in (log_scale, rot_delta, trans_delta):
-            p.requires_grad_(False)
+        for param in (log_scale, rot_delta, trans_delta):
+            param.requires_grad_(False)
         expression.requires_grad_(True)
 
         with torch.no_grad():
-            _, _, _, v0, l0 = evaluate()
-            v0 = v0.clone()
-            l0 = l0.clone()
+            _, _, _, neutral_gnm_verts, neutral_gnm_lm = eval_aligned_gnm()
+            neutral_gnm_verts = neutral_gnm_verts.clone()
+            neutral_gnm_lm = neutral_gnm_lm.clone()
 
-        optimize('expression', self.expression_steps, [{'params': [expression], 'lr': 0.03}], fv1, fl1, l0)
+        run_stage(
+            'expression',
+            self.expression_steps,
+            [{'params': [expression], 'lr': 0.03}],
+            targets.canonical_vertices,
+            targets.canonical_landmarks,
+            reference_landmarks=neutral_gnm_lm,
+        )
 
         with torch.no_grad():
-            ident, expr, nv, gv, gl = evaluate()
-            s_eff, r_eff, t_eff = current_alignment()
-            s_final = float(s_eff.item())
-            r_final = array(r_eff)
-            t_final = array(t_eff)
-            gnm_n_final = array(compute_vertex_normals(gv, self.gnm_faces))
-            flame_n_final = array(compute_vertex_normals(tensor(fv1), self.flame_faces))
+            ident_final, expr_final, native_verts, canonical_gnm_verts, canonical_gnm_lm = eval_aligned_gnm()
+            eff_scale, eff_rot, eff_trans = current_alignment()
+            final_scale = float(eff_scale.item())
+            final_rot = to_numpy(eff_rot)
+            final_trans = to_numpy(eff_trans)
+            gnm_normals_final = to_numpy(compute_vertex_normals(canonical_gnm_verts, self.gnm_faces))
+            flame_normals_final = to_numpy(
+                compute_vertex_normals(to_float_tensor(targets.canonical_vertices), self.flame_faces)
+            )
 
-        pose_residual = float(np.max(np.linalg.norm(fv1 @ pr.T + pt - fvp, axis=1)))
+        pose_residual = float(
+            np.max(np.linalg.norm(
+                targets.canonical_vertices @ targets.pose_rotation.T + targets.pose_translation - targets.posed_vertices,
+                axis=1,
+            ))
+        )
         if pose_residual > 1e-5:
             raise RuntimeError(f'Global pose is not rigid as assumed: {pose_residual}')
 
-        world_r = pr @ r_final
-        world_t = t_final @ pr.T + pt
-        world_v = s_final * array(nv) @ world_r.T + world_t
-        np.testing.assert_allclose(world_v, array(gv) @ pr.T + pt, atol=2e-6)
+        world_rot = targets.pose_rotation @ final_rot
+        world_trans = final_trans @ targets.pose_rotation.T + targets.pose_translation
+        world_verts = final_scale * to_numpy(native_verts) @ world_rot.T + world_trans
+        np.testing.assert_allclose(
+            world_verts,
+            to_numpy(canonical_gnm_verts) @ targets.pose_rotation.T + targets.pose_translation,
+            atol=2e-6,
+        )
+
+        gnm_faces_np = to_numpy(self.gnm.triangles)
+        flame_faces_np = to_numpy(self.flame.faces_tensor)
 
         np.savez(
-            out / 'gnm_params.npz',
-            identity=array(ident),
-            expression=array(expr),
-            rotations=array(rotations),
-            translation=array(translation),
-            scale=s_final,
-            rotation=world_r,
-            alignment_translation=world_t,
-            canonical_rotation=r_final,
-            canonical_translation=t_final,
-            pose_rotation=pr,
-            pose_translation=pt,
+            output_dir / 'gnm_params.npz',
+            identity=to_numpy(ident_final),
+            expression=to_numpy(expr_final),
+            rotations=to_numpy(rotations),
+            translation=to_numpy(translation),
+            scale=final_scale,
+            rotation=world_rot,
+            alignment_translation=world_trans,
+            canonical_rotation=final_rot,
+            canonical_translation=final_trans,
+            pose_rotation=targets.pose_rotation,
+            pose_translation=targets.pose_translation,
         )
-        np.savez(out / 'flame_params.npz', **{k: array(v) for k, v in params.items()})
-
-        gf = array(self.gnm.triangles)
-        ff = array(self.flame.faces_tensor)
-        for name, v_exp, f_exp in [('flame', fvp, ff), ('gnm', world_v, gf)]:
-            trimesh.Trimesh(vertices=v_exp, faces=f_exp, process=False).export(out / f'{name}.ply')
+        np.savez(output_dir / 'flame_params.npz', **{key: to_numpy(val) for key, val in params.items()})
+        for mesh_name, verts_exp, faces_exp in (('flame', targets.posed_vertices, flame_faces_np), ('gnm', world_verts, gnm_faces_np)):
+            trimesh.Trimesh(vertices=verts_exp, faces=faces_exp, process=False).export(output_dir / f'{mesh_name}.ply')
 
         np.savez(
-            out / 'geometry.npz',
-            flame_canonical=fv1,
-            gnm_canonical=array(gv),
-            flame_neutral=fv0,
-            gnm_neutral=array(v0),
-            flame_landmarks=array(fl1),
-            gnm_landmarks=array(gl),
-            gnm_world=world_v,
+            output_dir / 'geometry.npz',
+            flame_canonical=targets.canonical_vertices,
+            gnm_canonical=to_numpy(canonical_gnm_verts),
+            flame_neutral=targets.neutral_vertices,
+            gnm_neutral=to_numpy(neutral_gnm_verts),
+            flame_landmarks=to_numpy(targets.canonical_landmarks),
+            gnm_landmarks=to_numpy(canonical_gnm_lm),
+            gnm_world=world_verts,
         )
-        np.savez(out / 'surface_selection.npz', flame_indices=fi, gnm_indices=gi)
+        np.savez(
+            output_dir / 'surface_selection.npz',
+            flame_indices=selection.flame_face_ids,
+            gnm_indices=selection.gnm_face_ids,
+        )
 
-        def surface_stats(v_np, target_np, v_norm=None, t_norm=None):
-            d1, idx1 = cKDTree(target_np[fi]).query(v_np[gi])
-            d2, idx2 = cKDTree(v_np[gi]).query(target_np[fi])
-            res = {
-                'mean_nearest_vertex': float((d1.mean() + d2.mean()) / 2),
-                'rms_nearest_vertex': float(np.sqrt((np.mean(d1 * d1) + np.mean(d2 * d2)) / 2)),
-            }
-            if v_norm is not None and t_norm is not None:
-                c1 = np.abs((v_norm[gi] * t_norm[fi[idx1]]).sum(-1)).clip(0.0, 1.0)
-                c2 = np.abs((v_norm[gi[idx2]] * t_norm[fi]).sum(-1)).clip(0.0, 1.0)
-                ang = np.degrees(np.arccos(np.concatenate([c1, c2])))
-                res['mean_unsigned_normal_angle_deg'] = float(ang.mean())
-            return res
-
+        neutral_lm_raw_np = to_numpy(targets.neutral_landmarks_raw)
+        canonical_lm_np = to_numpy(targets.canonical_landmarks)
         report = {
             'version': 'fit_pipeline_v2',
-            'seconds': time.perf_counter() - start,
+            'seconds': time.perf_counter() - start_time,
             'units': 'Native FLAME coordinates',
             'identity_components': self.head_dims,
             'coarse_dims': self.coarse_dims,
             'fine_dims': self.fine_dims,
-            'expression_components': len(self.expr),
+            'expression_components': len(self.expr_indices),
             'normal_weight': self.normal_weight,
             'normal_min_dot': self.normal_min_dot,
             'p2plane_weight': self.p2plane_weight,
             'p2point_weight': self.p2point_weight,
             'tail_prior_mult': self.tail_prior_mult,
             'refine_alignment': self.refine_alignment,
-            'lip_contact_applied': lip_changes,
+            'lip_contact_applied': targets.lip_contact_changes,
             'expression_detail': self.expression_detail,
-            'aligned_neutral_landmarks': stats(init_l[17:] - fl0_raw[17:]),
-            'fitted_neutral_landmarks': stats(array(l0)[17:] - fl0_raw[17:]),
-            'target_landmarks_before_expression': stats(array(l0 - fl1)[17:]),
-            'target_landmarks_after_expression': stats(array(gl - fl1)[17:]),
-            'mouth_after_expression': stats(array(gl - fl1)[48:68]),
-            'eyes_after_expression': stats(array(gl - fl1)[36:48]),
-            'target_surface_after_expression': surface_stats(array(gv), fv1, gnm_n_final, flame_n_final),
-            'identity_norm': float(ident.norm()),
-            'expression_norm': float(expr.norm()),
+            'aligned_neutral_landmarks': error_stats(initial_lm[17:] - neutral_lm_raw_np[17:]),
+            'fitted_neutral_landmarks': error_stats(to_numpy(neutral_gnm_lm)[17:] - neutral_lm_raw_np[17:]),
+            'target_landmarks_before_expression': error_stats(to_numpy(neutral_gnm_lm - targets.canonical_landmarks)[17:]),
+            'target_landmarks_after_expression': error_stats(to_numpy(canonical_gnm_lm - targets.canonical_landmarks)[17:]),
+            'mouth_after_expression': error_stats(to_numpy(canonical_gnm_lm - targets.canonical_landmarks)[48:68]),
+            'eyes_after_expression': error_stats(to_numpy(canonical_gnm_lm - targets.canonical_landmarks)[36:48]),
+            'target_surface_after_expression': compute_surface_distance_stats(
+                to_numpy(canonical_gnm_verts),
+                targets.canonical_vertices,
+                selection.flame_face_ids,
+                selection.gnm_face_ids,
+                gnm_normals_final,
+                flame_normals_final,
+            ),
+            'identity_norm': float(ident_final.norm()),
+            'expression_norm': float(expr_final.norm()),
             'pose_recovery_max_error': pose_residual,
             'saved_mesh_reproduction_checked': True,
         }
-        write_json(out / 'fit_report.json', report)
-        write_json(out / 'loss_history.json', histories)
+        write_json(output_dir / 'fit_report.json', report)
+        write_json(output_dir / 'loss_history.json', histories)
         return {
             'params': params,
-            'flame_output': fp,
-            'world_vertices': tensor(world_v)[None],
-            'canonical_vertices': array(gv),
-            'target_canonical': fv1,
+            'flame_output': targets.posed_output,
+            'world_vertices': to_float_tensor(world_verts)[None],
+            'canonical_vertices': to_numpy(canonical_gnm_verts),
+            'target_canonical': targets.canonical_vertices,
             'report': report,
-            'faces': gf,
-            'neutral_gnm': array(v0),
-            'neutral_flame': fv0,
+            'faces': gnm_faces_np,
+            'neutral_gnm': to_numpy(neutral_gnm_verts),
+            'neutral_flame': targets.neutral_vertices,
         }
 
 
-def render_refine_stage3(result, renderer, gnm, out, steps=100, mouth_boost=3.0, grad_weight=0.8, hockey_mask=False):
-    """Optional Stage 3: mouth-ROI boosted render L1 + shading-gradient loss with landmark ceilings."""
-    from src.renderer.util import batch_orth_proj
-    saved = dict(np.load(out / 'gnm_params.npz'))
-    fp = result['params']
-    with torch.no_grad():
-        target_v = result['flame_output']['vertices'].detach()
-        ref = renderer(target_v, fp['cam'])['rendered_img'].detach()
-    refmask = (ref.abs().sum(1) > 0).float()
+def build_gnm_face_colors(gnm: object, faces: torch.Tensor) -> torch.Tensor:
+    from src.renderer.util import face_vertices
 
+    colors = torch.full((1, len(gnm.template_vertex_positions), 3), SMIRK_ALBEDO_GRAY)
+    return face_vertices(colors, faces)
+
+
+def select_gnm_render_faces(
+    gnm: object,
+    all_faces: np.ndarray,
+    hockey_mask: bool = False,
+    raw_triangle_mask: bool = False,
+    neutral_flame: Optional[np.ndarray] = None,
+    neutral_gnm: Optional[np.ndarray] = None,
+    flame_final_mask: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, str]:
+    """Select GNM front-face triangles for SMIRK-compatible rendering."""
     if hockey_mask:
         keep = np.asarray(gnm.vertex_group('hockey_mask')) > 0.5
+        mask_mode = 'standalone_gnm_hockey_mask'
+    elif raw_triangle_mask:
+        assert neutral_flame is not None and neutral_gnm is not None and flame_final_mask is not None
+        distances, nearest = cKDTree(neutral_flame).query(neutral_gnm)
+        face_set = np.zeros(len(neutral_flame), dtype=bool)
+        face_set[np.asarray(flame_final_mask)] = True
+        skin = build_skin_exterior_mask(gnm, exclude_eyes=False, exclude_ears=False)
+        keep = skin & face_set[nearest] & (distances < 0.025)
+        mask_mode = 'nearest_neighbor_triangle_transfer'
     else:
-        keep = np.asarray(gnm.vertex_group('skin_exterior')) > 0.5
-        for name in ['ears', 'eyes', 'mouth_sock', 'tongue', 'gums', 'teeth']:
-            keep &= np.asarray(gnm.vertex_group(name)) < 0.5
-    allfaces = np.asarray(gnm.triangles)
-    faces = torch.as_tensor(allfaces[keep[allfaces].all(1)], dtype=torch.long)[None]
+        keep = build_skin_exterior_mask(gnm, exclude_eyes=True, exclude_ears=True)
+        mask_mode = 'broad_skin_exterior_flame_silhouette'
 
-    gr = copy.deepcopy(renderer)
-    gr.render_full_head = True
-    gr.faces = faces
-    gr.face_colors = face_vertices_helper(gnm, faces)
+    selected = all_faces[np.all(keep[all_faces], axis=1)]
+    if len(selected) < 100:
+        raise ValueError(f'Too few GNM rendering faces selected ({len(selected)})')
+    return selected, mask_mode
 
-    rotation = tensor(saved['rotation'])
-    offset = tensor(saved['alignment_translation'])
+
+def build_mouth_roi_mask(
+    target_landmarks: torch.Tensor,
+    cam: torch.Tensor,
+    ref_mask: torch.Tensor,
+) -> torch.Tensor:
+    """Build a 224x224 binary mask covering the projected mouth and chin region."""
+    from src.renderer.util import batch_orth_proj
+
+    with torch.no_grad():
+        projected = batch_orth_proj(target_landmarks[:, 48:68], cam)[0, :, :2]
+        projected = projected * projected.new_tensor([1.0, -1.0])
+        pixels = (projected + 1.0) * (SMIRK_IMAGE_SIZE / 2.0)
+        x0 = max(0, int(pixels[:, 0].min().item()) - 18)
+        x1 = min(SMIRK_IMAGE_SIZE, int(pixels[:, 0].max().item()) + 18)
+        y0 = max(0, int(pixels[:, 1].min().item()) - 12)
+        y1 = min(SMIRK_IMAGE_SIZE, int(pixels[:, 1].max().item()) + 24)
+        roi = torch.zeros((1, 1, SMIRK_IMAGE_SIZE, SMIRK_IMAGE_SIZE), dtype=torch.float32)
+        roi[:, :, y0:y1, x0:x1] = 1.0
+        return roi * ref_mask[:, None]
+
+
+def compute_shading_gradient_l1(
+    rendered: torch.Tensor,
+    reference: torch.Tensor,
+    pixel_weights: torch.Tensor,
+    mask: torch.Tensor,
+) -> torch.Tensor:
+    """Compute weighted spatial gradient L1 inside the rendered face mask."""
+    gx_pred = rendered[:, :, :, 1:] - rendered[:, :, :, :-1]
+    gx_ref = reference[:, :, :, 1:] - reference[:, :, :, :-1]
+    wx = pixel_weights[:, :, :, 1:] * mask[:, :, :, :-1]
+
+    gy_pred = rendered[:, :, 1:, :] - rendered[:, :, :-1, :]
+    gy_ref = reference[:, :, 1:, :] - reference[:, :, :-1, :]
+    wy = pixel_weights[:, :, 1:, :] * mask[:, :, :-1, :]
+
+    grad_x = ((gx_pred - gx_ref).abs() * wx).sum() / (3.0 * wx.sum().clamp_min(1.0))
+    grad_y = ((gy_pred - gy_ref).abs() * wy).sum() / (3.0 * wy.sum().clamp_min(1.0))
+    return 0.5 * (grad_x + grad_y)
+
+
+def render_refine_stage3(
+    result: Dict[str, Any],
+    renderer: object,
+    gnm: object,
+    output_dir: Path,
+    steps: int = 100,
+    mouth_boost: float = 3.0,
+    grad_weight: float = 0.8,
+    hockey_mask: bool = False,
+) -> Dict[str, Any]:
+    """Optional Stage 3: mouth-ROI boosted render L1 plus shading-gradient refinement."""
+    saved = dict(np.load(output_dir / 'gnm_params.npz'))
+    flame_params = result['params']
+    with torch.no_grad():
+        target_verts = result['flame_output']['vertices'].detach()
+        ref_img = renderer(target_verts, flame_params['cam'])['rendered_img'].detach()
+    ref_mask = (ref_img.abs().sum(dim=1) > 0).float()
+
+    selected_faces, _ = select_gnm_render_faces(
+        gnm, np.asarray(gnm.triangles), hockey_mask=hockey_mask
+    )
+    faces_tensor = torch.as_tensor(selected_faces, dtype=torch.long)[None]
+
+    gnm_renderer = copy.deepcopy(renderer)
+    gnm_renderer.render_full_head = True
+    gnm_renderer.faces = faces_tensor
+    gnm_renderer.face_colors = build_gnm_face_colors(gnm, faces_tensor)
+
+    rotation = to_float_tensor(saved['rotation'])
+    offset = to_float_tensor(saved['alignment_translation'])
     scale = float(saved['scale'])
-    ident0 = tensor(saved['identity'])
-    expr0 = tensor(saved['expression'])
-    rot0 = tensor(saved['rotations'])
-    trans = tensor(saved['translation'])
+    ident0 = to_float_tensor(saved['identity'])
+    expr0 = to_float_tensor(saved['expression'])
+    rot0 = to_float_tensor(saved['rotations'])
+    trans = to_float_tensor(saved['translation'])
 
-    ids = torch.tensor([i for i, n in enumerate(gnm.identity_names) if n.startswith('head_')], dtype=torch.long)
-    exids = torch.tensor([
-        i for i, n in enumerate(gnm.expression_names)
-        if n.startswith(('left_eye_region_', 'right_eye_region_', 'lower_face_region_'))
-    ], dtype=torch.long)
+    head_ids = torch.tensor(
+        [idx for idx, name in enumerate(gnm.identity_names) if name.startswith('head_')],
+        dtype=torch.long,
+    )
+    expr_ids = torch.tensor(
+        [idx for idx, name in enumerate(gnm.expression_names) if name.startswith(EXPRESSION_PREFIXES)],
+        dtype=torch.long,
+    )
 
-    di = torch.zeros(1, len(ids), requires_grad=True)
-    de = torch.zeros(1, len(exids), requires_grad=True)
-    dr = torch.zeros_like(rot0, requires_grad=True)
-    jointmask = torch.zeros_like(rot0)
-    jointmask[:, list(gnm.joint_names).index('head')] = 1.0
+    delta_ident = torch.zeros(1, len(head_ids), requires_grad=True)
+    delta_expr = torch.zeros(1, len(expr_ids), requires_grad=True)
+    delta_rot = torch.zeros_like(rot0, requires_grad=True)
+    head_joint_mask = torch.zeros_like(rot0)
+    head_joint_mask[:, list(gnm.joint_names).index('head')] = 1.0
 
-    def evaluate():
+    def evaluate() -> Tuple[torch.Tensor, ...]:
         ident = ident0.clone()
-        ident[:, ids] = ident[:, ids] + di
+        ident[:, head_ids] = ident[:, head_ids] + delta_ident
         expr = expr0.clone()
-        expr[:, exids] = expr[:, exids] + de
-        rot = rot0 + dr * jointmask
-        v, l = gnm.vertices_and_landmarks(
-            gnm.LANDMARK_TYPE, identity=ident, expression=expr, rotations=rot, translation=trans)
-        world = scale * v @ rotation.T + offset
-        landmarks = scale * l @ rotation.T + offset
-        rendered_img = gr(world, fp['cam'])['rendered_img']
+        expr[:, expr_ids] = expr[:, expr_ids] + delta_expr
+        rot = rot0 + delta_rot * head_joint_mask
+        verts, landmarks = gnm.vertices_and_landmarks(
+            gnm.LANDMARK_TYPE, identity=ident, expression=expr, rotations=rot, translation=trans
+        )
+        world_verts = scale * verts @ rotation.T + offset
+        world_lm = scale * landmarks @ rotation.T + offset
+        rendered_img = gnm_renderer(world_verts, flame_params['cam'])['rendered_img']
         if not hockey_mask:
-            rendered_img = rendered_img * refmask[:, None]
-        return rendered_img, world, landmarks, ident, expr, rot
+            rendered_img = rendered_img * ref_mask[:, None]
+        return rendered_img, world_verts, world_lm, ident, expr, rot
 
     target_lm = result['flame_output']['landmarks_fan_3d'].detach()
     if target_lm.ndim == 2:
         target_lm = target_lm[None]
-    weights = torch.ones(68)
-    weights[:17] = 0.25
-    weights[48:68] = 2.0
+    lm_weights = torch.ones(68)
+    lm_weights[:17] = 0.25
+    lm_weights[48:68] = 2.0
+    mouth_roi = build_mouth_roi_mask(target_lm, flame_params['cam'], ref_mask)
 
-    # Build 2D mouth + chin ROI mask in rendered image coordinates (224x224)
-    with torch.no_grad():
-        proj_m = batch_orth_proj(target_lm[:, 48:68], fp['cam'])[0, :, :2]
-        proj_m = proj_m * proj_m.new_tensor([1.0, -1.0])
-        px_m = (proj_m + 1.0) * 112.0
-        x0 = max(0, int(px_m[:, 0].min().item()) - 18)
-        x1 = min(224, int(px_m[:, 0].max().item()) + 18)
-        y0 = max(0, int(px_m[:, 1].min().item()) - 12)
-        y1 = min(224, int(px_m[:, 1].max().item()) + 24)
-        mouth_roi = torch.zeros((1, 1, 224, 224), dtype=torch.float32)
-        mouth_roi[:, :, y0:y1, x0:x1] = 1.0
-        mouth_roi = mouth_roi * refmask[:, None]
-
-    initial = evaluate()
-    initial_lmk = float(((((initial[2] - target_lm) / 0.06).square().sum(-1)) * weights).mean().detach())
+    initial_state = evaluate()
+    initial_lmk = float(((((initial_state[2] - target_lm) / 0.06).square().sum(dim=-1)) * lm_weights).mean().detach())
     regions = {'nose': slice(27, 36), 'mouth': slice(48, 68)}
     region_baselines = {
-        name: float((initial[2][:, idx] - target_lm[:, idx]).norm(dim=-1).mean().detach())
+        name: float((initial_state[2][:, idx] - target_lm[:, idx]).norm(dim=-1).mean().detach())
         for name, idx in regions.items()
     }
 
-    def losses(res):
-        img, _, lm, ident, expr, rot = res
-        mask = ((img.detach().abs().sum(1) > 0) | (refmask > 0)).float()[:, None]
-        w_pix = mask * (1.0 + mouth_boost * mouth_roi)
-        l1 = ((img - ref).abs() * w_pix).sum() / (3.0 * w_pix.sum().clamp_min(1.0))
-        mouth_l1 = ((img - ref).abs() * mouth_roi).sum() / (3.0 * mouth_roi.sum().clamp_min(1.0))
+    def compute_objective(state: Sequence[torch.Tensor]) -> Tuple[torch.Tensor, Dict[str, float]]:
+        img, _, lm, ident, expr, rot = state
+        mask = ((img.detach().abs().sum(dim=1) > 0) | (ref_mask > 0)).float()[:, None]
+        pixel_weights = mask * (1.0 + mouth_boost * mouth_roi)
+        render_l1 = ((img - ref_img).abs() * pixel_weights).sum() / (3.0 * pixel_weights.sum().clamp_min(1.0))
+        mouth_l1 = ((img - ref_img).abs() * mouth_roi).sum() / (3.0 * mouth_roi.sum().clamp_min(1.0))
+        grad_l1 = compute_shading_gradient_l1(img, ref_img, pixel_weights, mask)
 
-        # Spatial shading-gradient L1 inside the face mask (sharpens lip crease & chin pout)
-        gx_img = img[:, :, :, 1:] - img[:, :, :, :-1]
-        gx_ref = ref[:, :, :, 1:] - ref[:, :, :, :-1]
-        wx = w_pix[:, :, :, 1:] * mask[:, :, :, :-1]
-        gy_img = img[:, :, 1:, :] - img[:, :, :-1, :]
-        gy_ref = ref[:, :, 1:, :] - ref[:, :, :-1, :]
-        wy = w_pix[:, :, 1:, :] * mask[:, :, :-1, :]
-        grad_l1 = 0.5 * (
-            ((gx_img - gx_ref).abs() * wx).sum() / (3.0 * wx.sum().clamp_min(1.0))
-            + ((gy_img - gy_ref).abs() * wy).sum() / (3.0 * wy.sum().clamp_min(1.0))
+        lmk_mse = (((lm - target_lm) / 0.06).square().sum(dim=-1) * lm_weights).mean()
+        reg_loss = (
+            (ident - ident0).square().mean()
+            + (expr - expr0).square().mean()
+            + (rot - rot0).square().mean()
         )
-
-        lmk = (((lm - target_lm) / 0.06).square().sum(-1) * weights).mean()
-        reg = (ident - ident0).square().mean() + (expr - expr0).square().mean() + (rot - rot0).square().mean()
-        drift = torch.relu(lmk - initial_lmk)
-        region_vals = {name: (lm[:, idx] - target_lm[:, idx]).norm(dim=-1).mean() for name, idx in regions.items()}
-        ratios = torch.stack([region_vals[n] / max(region_baselines[n], 1e-8) for n in regions])
+        drift_penalty = torch.relu(lmk_mse - initial_lmk)
+        region_errs = {
+            name: (lm[:, idx] - target_lm[:, idx]).norm(dim=-1).mean()
+            for name, idx in regions.items()
+        }
+        ratios = torch.stack([region_errs[name] / max(region_baselines[name], 1e-8) for name in regions])
         region_loss = 0.01 * ratios.sum() + 0.5 * torch.relu(ratios - 1.0).square().sum()
-        total = l1 + grad_weight * grad_l1 + 3.0 * lmk + 10.0 * drift + 0.001 * reg + region_loss
-        rec = {
+
+        total = render_l1 + grad_weight * grad_l1 + 3.0 * lmk_mse + 10.0 * drift_penalty + 0.001 * reg_loss + region_loss
+        metrics = {
             'total': float(total.item()),
-            'render_l1': float(l1.item()),
+            'render_l1': float(render_l1.item()),
             'mouth_render_l1': float(mouth_l1.item()),
             'grad_l1': float(grad_l1.item()),
-            'lmk_mse': float(lmk.item()),
-            **{n + '_err': float(v.item()) for n, v in region_vals.items()},
+            'lmk_mse': float(lmk_mse.item()),
+            **{f'{name}_err': float(val.item()) for name, val in region_errs.items()},
         }
-        return total, rec
+        return total, metrics
 
-    opt = torch.optim.Adam([
-        {'params': [di], 'lr': 0.006},
-        {'params': [de], 'lr': 0.005},
-        {'params': [dr], 'lr': 0.0002},
+    optimizer = torch.optim.Adam([
+        {'params': [delta_ident], 'lr': 0.006},
+        {'params': [delta_expr], 'lr': 0.005},
+        {'params': [delta_rot], 'lr': 0.0002},
     ])
-    best = float('inf')
-    best_state = [torch.zeros_like(x) for x in (di, de, dr)]
+    best_total = float('inf')
+    best_deltas = [torch.zeros_like(param) for param in (delta_ident, delta_expr, delta_rot)]
     best_step = 0
     feasible_steps = 0
 
     for step in range(steps + 1):
-        opt.zero_grad()
-        res = evaluate()
-        loss, rec = losses(res)
+        optimizer.zero_grad()
+        state = evaluate()
+        loss, metrics = compute_objective(state)
         if not torch.isfinite(loss):
             raise RuntimeError('Nonfinite render refinement loss')
-        feasible = all(rec[n + '_err'] <= region_baselines[n] + 1e-10 for n in regions)
+        feasible = all(metrics[f'{name}_err'] <= region_baselines[name] + 1e-10 for name in regions)
         feasible_steps += int(feasible)
-        if feasible and rec['total'] < best:
-            best = rec['total']
+        if feasible and metrics['total'] < best_total:
+            best_total = metrics['total']
             best_step = step
-            best_state = [x.detach().clone() for x in (di, de, dr)]
+            best_deltas = [param.detach().clone() for param in (delta_ident, delta_expr, delta_rot)]
         if step % 20 == 0 or step == steps:
-            print(f'  render_refine {step}/{steps}: l1={rec["render_l1"]:.5f} feasible={feasible}', flush=True)
+            print(f'  render_refine {step}/{steps}: l1={metrics["render_l1"]:.5f} feasible={feasible}', flush=True)
         if step < steps:
             loss.backward()
-            torch.nn.utils.clip_grad_norm_([di, de, dr], 1.0)
-            opt.step()
+            torch.nn.utils.clip_grad_norm_([delta_ident, delta_expr, delta_rot], 1.0)
+            optimizer.step()
 
     with torch.no_grad():
-        for x, y in zip((di, de, dr), best_state):
-            x.copy_(y)
-        final = evaluate()
-        world_v = final[1][0].cpu().numpy()
-        saved['identity'] = final[3].cpu().numpy()
-        saved['expression'] = final[4].cpu().numpy()
-        saved['rotations'] = final[5].cpu().numpy()
-        np.savez(out / 'gnm_params.npz', **saved)
-        trimesh.Trimesh(vertices=world_v, faces=result['faces'], process=False).export(out / 'gnm.ply')
-        result['world_vertices'] = final[1].detach().cpu()
+        for param, best_val in zip((delta_ident, delta_expr, delta_rot), best_deltas):
+            param.copy_(best_val)
+        final_state = evaluate()
+        world_verts_np = final_state[1][0].cpu().numpy()
+        saved['identity'] = final_state[3].cpu().numpy()
+        saved['expression'] = final_state[4].cpu().numpy()
+        saved['rotations'] = final_state[5].cpu().numpy()
+        np.savez(output_dir / 'gnm_params.npz', **saved)
+        trimesh.Trimesh(vertices=world_verts_np, faces=result['faces'], process=False).export(output_dir / 'gnm.ply')
+        result['world_vertices'] = final_state[1].detach().cpu()
 
-    _, init_rec = losses([x.detach() for x in initial])
-    _, final_rec = losses([x.detach() for x in final])
+    _, init_metrics = compute_objective([item.detach() for item in initial_state])
+    _, final_metrics = compute_objective([item.detach() for item in final_state])
     refine_report = {
         'steps': steps,
         'selected_step': best_step,
         'feasible_steps': feasible_steps,
-        'initial': init_rec,
-        'final': final_rec,
+        'initial': init_metrics,
+        'final': final_metrics,
     }
-    write_json(out / 'render_refine_report.json', refine_report)
+    write_json(output_dir / 'render_refine_report.json', refine_report)
     return refine_report
 
 
-def face_vertices_helper(gnm, faces):
-    from src.renderer.util import face_vertices
-    colors = torch.full((1, len(gnm.template_vertex_positions), 3), 180.0 / 255.0)
-    return face_vertices(colors, faces)
-
-
-def crop_image(path, run_mediapipe):
+def crop_face_image(path: Path, run_mediapipe: Any) -> Tuple[torch.Tensor, np.ndarray]:
+    """Detect face landmarks with MediaPipe and warp to a 224x224 RGB crop."""
     image = cv2.imread(str(path))
     if image is None:
         raise ValueError(f'Cannot read {path}')
-    lm = run_mediapipe(image)
-    if lm is None:
+    landmarks = run_mediapipe(image)
+    if landmarks is None:
         raise ValueError(f'No face detected: {path}')
-    lm = lm[:, :2]
-    left, top = lm.min(0)
-    right, bottom = lm.max(0)
-    size = int(((right - left + bottom - top) / 2) * 1.4)
-    cx, cy = (left + right) / 2, (top + bottom) / 2
-    src = np.array([[cx - size / 2, cy - size / 2], [cx - size / 2, cy + size / 2], [cx + size / 2, cy - size / 2]])
-    tf = estimate_transform('similarity', src, np.array([[0, 0], [0, 223], [223, 0]]))
-    crop = warp(image, tf.inverse, output_shape=(224, 224), preserve_range=True).astype(np.uint8)
-    lm = (tf.params @ np.column_stack([lm, np.ones(len(lm))]).T).T[:, :2]
-    return tensor(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)).permute(2, 0, 1)[None] / 255.0, lm
+    landmarks = landmarks[:, :2]
+    left, top = landmarks.min(axis=0)
+    right, bottom = landmarks.max(axis=0)
+    crop_size = int(((right - left + bottom - top) / 2.0) * 1.4)
+    center_x, center_y = (left + right) / 2.0, (top + bottom) / 2.0
+    src_pts = np.array([
+        [center_x - crop_size / 2.0, center_y - crop_size / 2.0],
+        [center_x - crop_size / 2.0, center_y + crop_size / 2.0],
+        [center_x + crop_size / 2.0, center_y - crop_size / 2.0],
+    ])
+    dst_pts = np.array([[0, 0], [0, SMIRK_IMAGE_SIZE - 1], [SMIRK_IMAGE_SIZE - 1, 0]])
+    transform = estimate_transform('similarity', src_pts, dst_pts)
+    warped = warp(image, transform.inverse, output_shape=(SMIRK_IMAGE_SIZE, SMIRK_IMAGE_SIZE), preserve_range=True).astype(np.uint8)
+    warped_lm = (transform.params @ np.column_stack([landmarks, np.ones(len(landmarks))]).T).T[:, :2]
+    rgb_tensor = to_float_tensor(cv2.cvtColor(warped, cv2.COLOR_BGR2RGB)).permute(2, 0, 1)[None] / 255.0
+    return rgb_tensor, warped_lm
 
 
-def save_image(path, x):
-    a = array(x)[0].transpose(1, 2, 0)
-    Image.fromarray(np.uint8(np.clip(a, 0, 1) * 255)).save(path)
+def save_rgb_tensor(path: Path, tensor: torch.Tensor) -> None:
+    pixels = to_numpy(tensor)[0].transpose(1, 2, 0)
+    Image.fromarray(np.uint8(np.clip(pixels, 0.0, 1.0) * 255.0)).save(path)
 
 
 def translator_test(
-    result, image, lm, renderer, generator, gnm, flame, out, masking, create_mask, face_vertices,
-    raw_triangle_mask=False, hockey_mask=False,
-):
+    result: Dict[str, Any],
+    image: torch.Tensor,
+    landmarks_2d: np.ndarray,
+    renderer: object,
+    generator: object,
+    gnm: object,
+    flame: object,
+    output_dir: Path,
+    masking: Any,
+    create_mask: Any,
+    face_vertices: Any,
+    raw_triangle_mask: bool = False,
+    hockey_mask: bool = False,
+) -> Dict[str, Any]:
+    """Render fitted GNM mesh and compare frozen SMIRK translator output against FLAME."""
     with torch.no_grad():
         baseline = renderer(result['flame_output']['vertices'], result['params']['cam'])
         ref_img = baseline['rendered_img']
         ref_mask = (ref_img.abs().sum(dim=1, keepdim=True) > 0).float()
 
-        faces = result['faces']
-        if hockey_mask:
-            keep = np.asarray(gnm.vertex_group('hockey_mask')) > 0.5
-            selected = faces[np.all(keep[faces], axis=1)]
-            mask_mode = 'standalone_gnm_hockey_mask'
-        elif raw_triangle_mask:
-            d, nearest = cKDTree(result['neutral_flame']).query(result['neutral_gnm'])
-            face_set = np.zeros(len(result['neutral_flame']), dtype=bool)
-            face_set[np.asarray(renderer.final_mask)] = True
-            skin = gnm.vertex_group('skin_exterior') > 0.5
-            for name in ['mouth_sock', 'tongue', 'gums', 'teeth']:
-                skin &= gnm.vertex_group(name) < 0.5
-            keep = skin & face_set[nearest] & (d < 0.025)
-            selected = faces[np.all(keep[faces], axis=1)]
-            mask_mode = 'nearest_neighbor_triangle_transfer'
-        else:
-            keep = np.asarray(gnm.vertex_group('skin_exterior')) > 0.5
-            for name in ['ears', 'eyes', 'mouth_sock', 'tongue', 'gums', 'teeth']:
-                keep &= np.asarray(gnm.vertex_group(name)) < 0.5
-            selected = faces[np.all(keep[faces], axis=1)]
-            mask_mode = 'broad_skin_exterior_flame_silhouette'
-
-        if len(selected) < 100:
-            raise ValueError('Too few GNM rendering faces')
-        gr = copy.deepcopy(renderer)
-        gr.render_full_head = True
-        gr.faces = torch.tensor(selected, dtype=torch.long)[None]
-        colors = torch.full_like(result['world_vertices'], 180.0 / 255.0)
-        gr.face_colors = face_vertices(colors, gr.faces)
-        rendered_raw = gr(result['world_vertices'], result['params']['cam'])['rendered_img']
+        selected_faces, mask_mode = select_gnm_render_faces(
+            gnm,
+            result['faces'],
+            hockey_mask=hockey_mask,
+            raw_triangle_mask=raw_triangle_mask,
+            neutral_flame=result['neutral_flame'],
+            neutral_gnm=result['neutral_gnm'],
+            flame_final_mask=getattr(renderer, 'final_mask', None),
+        )
+        gnm_renderer = copy.deepcopy(renderer)
+        gnm_renderer.render_full_head = True
+        gnm_renderer.faces = torch.tensor(selected_faces, dtype=torch.long)[None]
+        colors = torch.full_like(result['world_vertices'], SMIRK_ALBEDO_GRAY)
+        gnm_renderer.face_colors = face_vertices(colors, gnm_renderer.faces)
+        rendered_raw = gnm_renderer(result['world_vertices'], result['params']['cam'])['rendered_img']
         rendered = rendered_raw if (hockey_mask or raw_triangle_mask) else rendered_raw * ref_mask
 
         torch.manual_seed(42)
         np.random.seed(42)
-        hull = torch.from_numpy(create_mask(lm, (224, 224))).float().unsqueeze(0)
+        hull = torch.from_numpy(create_mask(landmarks_2d, (SMIRK_IMAGE_SIZE, SMIRK_IMAGE_SIZE))).float().unsqueeze(0)
         render_mask = 1.0 - (ref_img == 0).all(dim=1, keepdim=True).float()
         points, _ = masking.mesh_based_mask_uniform_faces(
             baseline['transformed_vertices'],
@@ -793,83 +1173,137 @@ def translator_test(
             face_probabilities=masking.load_probabilities_per_FLAME_triangle(),
             mask_ratio=0.05,
         )
-        pmask = torch.zeros_like(render_mask)
+        point_mask = torch.zeros_like(render_mask)
         sign = torch.randint(0, 2, (points.size(0),)) * 2 - 1
-        rs = torch.rand((points.size(0),)) * 4 + 1
-        bound = (points.size(1) * 0.2 * (rs ** sign)).long()
-        for i in range(points.size(0)):
-            pmask[i, :, points[i, :bound[i], 1], points[i, :bound[i], 0]] = 1
-        masked = masking.masking(image, hull, image * pmask, 10, rendered_mask=render_mask)
-        rec_f = generator(torch.cat([ref_img, masked], dim=1))
-        rec_g = generator(torch.cat([rendered, masked], dim=1))
+        scale_rand = torch.rand((points.size(0),)) * 4 + 1
+        bound = (points.size(1) * 0.2 * (scale_rand ** sign)).long()
+        for idx in range(points.size(0)):
+            point_mask[idx, :, points[idx, :bound[idx], 1], points[idx, :bound[idx], 0]] = 1
+        masked_input = masking.masking(image, hull, image * point_mask, 10, rendered_mask=render_mask)
 
-        for name, x in [
-            ('input', image), ('masked_input', masked),
-            ('flame_render', ref_img), ('gnm_render', rendered),
-            ('flame_reconstruction', rec_f), ('gnm_reconstruction', rec_g),
-        ]:
-            save_image(out / f'{name}.png', x)
+        rec_flame = generator(torch.cat([ref_img, masked_input], dim=1))
+        rec_gnm = generator(torch.cat([rendered, masked_input], dim=1))
 
-        def mae(x, region=None):
-            delta = (x - image).abs()
-            return float(delta.mean()) if region is None else float((delta * region).sum() / (region.sum() * 3).clamp_min(1))
+        for name, img_tensor in (
+            ('input', image),
+            ('masked_input', masked_input),
+            ('flame_render', ref_img),
+            ('gnm_render', rendered),
+            ('flame_reconstruction', rec_flame),
+            ('gnm_reconstruction', rec_gnm),
+        ):
+            save_rgb_tensor(output_dir / f'{name}.png', img_tensor)
 
-        gnm_cov = (rendered_raw.abs().sum(dim=1, keepdim=True) > 0)
-        target_cov = (ref_mask > 0)
-        sil_iou = float((gnm_cov & target_cov).sum() / (gnm_cov | target_cov).sum().clamp_min(1))
+        def image_mae(pred: torch.Tensor, region: Optional[torch.Tensor] = None) -> float:
+            delta = (pred - image).abs()
+            if region is None:
+                return float(delta.mean())
+            return float((delta * region).sum() / (region.sum() * 3.0).clamp_min(1.0))
+
+        gnm_cov = rendered_raw.abs().sum(dim=1, keepdim=True) > 0
+        target_cov = ref_mask > 0
+        silhouette_iou = float((gnm_cov & target_cov).sum() / (gnm_cov | target_cov).sum().clamp_min(1))
         report = {
             'render_mask_mode': mask_mode,
-            'silhouette_iou': sil_iou,
-            'flame_full_image_mae': mae(rec_f),
-            'gnm_full_image_mae': mae(rec_g),
-            'flame_hull_mae': mae(rec_f, hull),
-            'gnm_hull_mae': mae(rec_g, hull),
-            'reconstruction_difference_mae': float((rec_g - rec_f).abs().mean()),
-            'reconstruction_vs_flame_face_mae': float(((rec_g - rec_f).abs() * ref_mask).sum() / (3.0 * ref_mask.sum().clamp_min(1.0))),
+            'silhouette_iou': silhouette_iou,
+            'flame_full_image_mae': image_mae(rec_flame),
+            'gnm_full_image_mae': image_mae(rec_gnm),
+            'flame_hull_mae': image_mae(rec_flame, hull),
+            'gnm_hull_mae': image_mae(rec_gnm, hull),
+            'reconstruction_difference_mae': float((rec_gnm - rec_flame).abs().mean()),
+            'reconstruction_vs_flame_face_mae': float(
+                ((rec_gnm - rec_flame).abs() * ref_mask).sum() / (3.0 * ref_mask.sum().clamp_min(1.0))
+            ),
             'render_difference_mae': float((rendered - ref_img).abs().mean()),
-            'render_face_mae': float(((rendered - ref_img).abs() * ref_mask).sum() / (3.0 * ref_mask.sum().clamp_min(1.0))),
+            'render_face_mae': float(
+                ((rendered - ref_img).abs() * ref_mask).sum() / (3.0 * ref_mask.sum().clamp_min(1.0))
+            ),
             'target_missing_pixels': int((target_cov & ~gnm_cov).sum()),
-            'gnm_render_faces': len(selected),
+            'gnm_render_faces': len(selected_faces),
         }
-        write_json(out / 'translator_report.json', report)
-        np.savez(out / 'gnm_render_faces.npz', faces=selected)
+        write_json(output_dir / 'translator_report.json', report)
+        np.savez(output_dir / 'gnm_render_faces.npz', faces=selected_faces)
         return report
 
 
-def main():
+def parse_args() -> argparse.Namespace:
     defaults = resolve_project_paths()
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--smirk', type=Path, default=defaults['smirk_repo'])
-    p.add_argument('--gnm-repo', type=Path, default=defaults['gnm_repo'])
-    p.add_argument('--gnm-model', type=Path, default=defaults['gnm_model'])
-    p.add_argument('--images', nargs='+', type=Path)
-    p.add_argument('--params', type=Path)
-    p.add_argument('--out', type=Path, default=REPO_ROOT / 'outputs/phase1_fit')
-    p.add_argument('--identity-steps', type=int, default=300)
-    p.add_argument('--expression-steps', type=int, default=350)
-    p.add_argument('--head-dims', type=int, default=170)
-    p.add_argument('--normal-weight', type=float, default=0.15)
-    p.add_argument('--normal-min-dot', type=float, default=0.5)
-    p.add_argument('--p2plane-weight', type=float, default=1.0)
-    p.add_argument('--p2point-weight', type=float, default=0.15)
-    p.add_argument('--tail-prior-mult', type=float, default=4.0)
-    p.add_argument('--no-refine-alignment', action='store_true')
-    p.add_argument('--no-lip-contact', action='store_true')
-    p.add_argument('--no-expression-detail', action='store_true')
-    p.add_argument('--render-refine-steps', type=int, default=100)
-    p.add_argument('--hockey-mask', action='store_true', help='Use GNM native hockey_mask truncation with zero FLAME 2D silhouette clipping (standalone mode)')
-    p.add_argument('--raw-triangle-mask', action='store_true', help='Use old nearest-neighbor triangle transfer instead of clean broad skin + FLAME silhouette mask')
-    args = p.parse_args()
-
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--smirk', type=Path, default=defaults['smirk_repo'])
+    parser.add_argument('--gnm-repo', type=Path, default=defaults['gnm_repo'])
+    parser.add_argument('--gnm-model', type=Path, default=defaults['gnm_model'])
+    parser.add_argument('--images', nargs='+', type=Path)
+    parser.add_argument('--params', type=Path)
+    parser.add_argument('--out', type=Path, default=REPO_ROOT / 'outputs/phase1_fit')
+    parser.add_argument('--identity-steps', type=int, default=300)
+    parser.add_argument('--expression-steps', type=int, default=350)
+    parser.add_argument('--head-dims', type=int, default=170)
+    parser.add_argument('--normal-weight', type=float, default=0.15)
+    parser.add_argument('--normal-min-dot', type=float, default=0.5)
+    parser.add_argument('--p2plane-weight', type=float, default=1.0)
+    parser.add_argument('--p2point-weight', type=float, default=0.15)
+    parser.add_argument('--tail-prior-mult', type=float, default=4.0)
+    parser.add_argument('--no-refine-alignment', action='store_true')
+    parser.add_argument('--no-lip-contact', action='store_true')
+    parser.add_argument('--no-expression-detail', action='store_true')
+    parser.add_argument('--render-refine-steps', type=int, default=100)
+    parser.add_argument(
+        '--hockey-mask',
+        action='store_true',
+        help='Use GNM native hockey_mask truncation with zero FLAME 2D silhouette clipping (standalone mode)',
+    )
+    parser.add_argument(
+        '--raw-triangle-mask',
+        action='store_true',
+        help='Use old nearest-neighbor triangle transfer instead of clean broad skin + FLAME silhouette mask',
+    )
+    args = parser.parse_args()
     if args.params and args.images:
-        p.error('Choose --params or --images')
+        parser.error('Choose --params or --images')
+    return args
+
+
+def resolve_sample_images(smirk_repo: Path, output_dir: Path, explicit_images: Optional[List[Path]]) -> List[Path]:
+    if explicit_images is not None:
+        return [path.resolve() for path in explicit_images]
+    sources = [smirk_repo / 'samples/test_image1.png', smirk_repo / 'samples/test_image2.png']
+    capture = cv2.VideoCapture(str(smirk_repo / 'samples/skarsgard.mp4'))
+    capture.set(cv2.CAP_PROP_POS_FRAMES, 74)
+    ok, frame = capture.read()
+    capture.release()
+    if not ok:
+        raise ValueError('Cannot extract third sample frame')
+    extracted = output_dir / 'skarsgard_frame74.png'
+    cv2.imwrite(str(extracted), frame)
+    sources.append(extracted)
+    return sources
+
+
+def save_comparison_sheet(output_dir: Path, completed: Sequence[Dict[str, Any]]) -> None:
+    labels = ('Input', 'FLAME render', 'GNM render', 'FLAME reconstruction', 'GNM reconstruction')
+    files = ('input', 'flame_render', 'gnm_render', 'flame_reconstruction', 'gnm_reconstruction')
+    row_height = SMIRK_IMAGE_SIZE + 30
+    sheet = Image.new('RGB', (SMIRK_IMAGE_SIZE * len(files), row_height * len(completed)), 'white')
+    draw = ImageDraw.Draw(sheet)
+    for row_idx, record in enumerate(completed):
+        for col_idx, (label, file_stem) in enumerate(zip(labels, files)):
+            draw.text(
+                (SMIRK_IMAGE_SIZE * col_idx + 4, row_height * row_idx + 3),
+                f'{record["sample"]} / {label}',
+                fill='black',
+            )
+            tile = Image.open(output_dir / record['sample'] / f'{file_stem}.png')
+            sheet.paste(tile, (SMIRK_IMAGE_SIZE * col_idx, row_height * row_idx + 30))
+    sheet.save(output_dir / 'comparison.png')
+
+
+def main() -> None:
+    args = parse_args()
     args.out = args.out.resolve()
     args.out.mkdir(parents=True, exist_ok=True)
     args.smirk = args.smirk.resolve()
     args.gnm_repo = args.gnm_repo.resolve()
     args.gnm_model = args.gnm_model.resolve()
-    if args.images:
-        args.images = [x.resolve() for x in args.images]
     if args.params:
         args.params = args.params.resolve()
 
@@ -880,14 +1314,16 @@ def main():
     sys.path.insert(0, str(args.gnm_repo))
     os.chdir(args.smirk)
 
-    from src.FLAME.FLAME import FLAME
     from gnm.shape import gnm_pytorch
+    from src.FLAME.FLAME import FLAME
+
     flame = FLAME(flame_model_path=str(args.smirk / 'assets/FLAME2020/generic_model_numpy.pkl')).cpu().eval()
     gnm = gnm_pytorch.GNM.from_custom_file(str(args.gnm_model)).cpu().eval()
     gnm.LANDMARK_TYPE = gnm_pytorch.GNMLandmarksType.HEAD_SPARSE_68
 
     fitter = FitterV2(
-        flame, gnm,
+        flame,
+        gnm,
         identity_steps=args.identity_steps,
         expression_steps=args.expression_steps,
         head_dims=args.head_dims,
@@ -902,70 +1338,86 @@ def main():
     )
 
     if args.params:
-        result = fitter.run(load_params(args.params), args.out)
+        result = fitter.run(load_flame_params(args.params), args.out)
         print(json.dumps(result['report'], indent=2))
         return
 
-    import src.smirk_encoder as enc
+    import src.smirk_encoder as smirk_enc
     import timm
 
-    def backbone(name, pretrained=True):
+    def offline_backbone(name: str, pretrained: bool = True) -> Tuple[torch.nn.Module, int]:
         model = timm.create_model(name, pretrained=False, features_only=True)
         return model, model.feature_info[-1]['num_chs']
 
-    enc.create_backbone = backbone
-    from src.smirk_generator import SmirkGenerator
+    smirk_enc.create_backbone = offline_backbone
+    import src.utils.masking as masking
     from src.renderer.renderer import Renderer
     from src.renderer.util import face_vertices
-    import src.utils.masking as masking
+    from src.smirk_generator import SmirkGenerator
     from utils.image_utils import create_mask
     from utils.mediapipe_utils import run_mediapipe
 
     checkpoint_path = args.smirk / 'pretrained_models/SMIRK_em1.pt'
     checkpoint = torch.load(checkpoint_path, map_location='cpu', weights_only=True)
-    encoder = enc.SmirkEncoder().cpu().eval()
+    encoder = smirk_enc.SmirkEncoder().cpu().eval()
     generator = SmirkGenerator(in_channels=6, out_channels=3, init_features=32, res_blocks=5).cpu().eval()
-    for prefix, model in [('smirk_encoder.', encoder), ('smirk_generator.', generator)]:
-        model.load_state_dict({k[len(prefix):]: v for k, v in checkpoint.items() if k.startswith(prefix)}, strict=True)
-        for par in model.parameters():
-            par.requires_grad_(False)
+    for prefix, module in (('smirk_encoder.', encoder), ('smirk_generator.', generator)):
+        weights = {key[len(prefix):]: val for key, val in checkpoint.items() if key.startswith(prefix)}
+        module.load_state_dict(weights, strict=True)
+        for param in module.parameters():
+            param.requires_grad_(False)
     renderer = Renderer().cpu().eval()
 
-    sources = args.images
-    if sources is None:
-        sources = [args.smirk / 'samples/test_image1.png', args.smirk / 'samples/test_image2.png']
-        cap = cv2.VideoCapture(str(args.smirk / 'samples/skarsgard.mp4'))
-        cap.set(cv2.CAP_PROP_POS_FRAMES, 74)
-        ok, frame = cap.read()
-        cap.release()
-        if not ok:
-            raise ValueError('Cannot extract third sample frame')
-        extracted = args.out / 'skarsgard_frame74.png'
-        cv2.imwrite(str(extracted), frame)
-        sources.append(extracted)
-
-    summary = []
+    sources = resolve_sample_images(args.smirk, args.out, args.images)
+    summary: List[Dict[str, Any]] = []
     for index, path in enumerate(sources):
-        name = f'{index + 1:02d}_{path.stem}'
-        out = args.out / name
-        out.mkdir(exist_ok=True)
-        print(f'Processing {name}: {path}', flush=True)
+        sample_name = f'{index + 1:02d}_{path.stem}'
+        sample_out = args.out / sample_name
+        sample_out.mkdir(exist_ok=True)
+        print(f'Processing {sample_name}: {path}', flush=True)
         try:
-            image, lm = crop_image(path, run_mediapipe)
+            image, landmarks_2d = crop_face_image(path, run_mediapipe)
             with torch.no_grad():
-                params = encoder(image)
-            result = fitter.run(params, out)
-            rr = None
+                flame_params = encoder(image)
+            fit_result = fitter.run(flame_params, sample_out)
+            refine_report = None
             if args.render_refine_steps > 0:
-                rr = render_refine_stage3(result, renderer, gnm, out, steps=args.render_refine_steps, hockey_mask=args.hockey_mask)
-            tr = translator_test(result, image, lm, renderer, generator, gnm, flame, out, masking, create_mask, face_vertices, raw_triangle_mask=args.raw_triangle_mask, hockey_mask=args.hockey_mask)
-            summary.append({'sample': name, 'source': str(path), 'status': 'completed',
-                            'fit': result['report'], 'render_refine': rr, 'translator': tr})
-        except Exception as exc:
-            import traceback
-            (out / 'error.log').write_text(traceback.format_exc())
-            summary.append({'sample': name, 'status': 'failed', 'error': str(exc)})
+                refine_report = render_refine_stage3(
+                    fit_result,
+                    renderer,
+                    gnm,
+                    sample_out,
+                    steps=args.render_refine_steps,
+                    hockey_mask=args.hockey_mask,
+                )
+            translator_report = translator_test(
+                fit_result,
+                image,
+                landmarks_2d,
+                renderer,
+                generator,
+                gnm,
+                flame,
+                sample_out,
+                masking,
+                create_mask,
+                face_vertices,
+                raw_triangle_mask=args.raw_triangle_mask,
+                hockey_mask=args.hockey_mask,
+            )
+            summary.append({
+                'sample': sample_name,
+                'source': str(path),
+                'status': 'completed',
+                'fit': fit_result['report'],
+                'render_refine': refine_report,
+                'translator': translator_report,
+            })
+        except (RuntimeError, ValueError, OSError) as exc:
+            (sample_out / 'error.log').write_text(traceback.format_exc())
+            summary.append({'sample': sample_name, 'status': 'failed', 'error': str(exc)})
             print(traceback.format_exc(), flush=True)
+
         write_json(args.out / 'summary.json', {
             'version': 'fit_single',
             'git': git_metadata(REPO_ROOT),
@@ -974,17 +1426,9 @@ def main():
             'checkpoint_sha256': hashlib.sha256(checkpoint_path.read_bytes()).hexdigest(),
         })
 
-    completed = [r for r in summary if r['status'] == 'completed']
+    completed = [record for record in summary if record['status'] == 'completed']
     if completed:
-        labels = ['Input', 'FLAME render', 'GNM render', 'FLAME reconstruction', 'GNM reconstruction']
-        files = ['input', 'flame_render', 'gnm_render', 'flame_reconstruction', 'gnm_reconstruction']
-        sheet = Image.new('RGB', (224 * 5, 254 * len(completed)), 'white')
-        draw = ImageDraw.Draw(sheet)
-        for row, res in enumerate(completed):
-            for col, (label, file) in enumerate(zip(labels, files)):
-                draw.text((224 * col + 4, 254 * row + 3), f'{res["sample"]} / {label}', fill='black')
-                sheet.paste(Image.open(args.out / res['sample'] / f'{file}.png'), (224 * col, 254 * row + 30))
-        sheet.save(args.out / 'comparison.png')
+        save_comparison_sheet(args.out, completed)
     print(f'Completed {len(completed)}/{len(sources)} samples. Output: {args.out}', flush=True)
     if len(completed) != len(sources):
         raise SystemExit(1)

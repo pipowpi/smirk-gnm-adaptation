@@ -6,13 +6,64 @@ Note:
 """
 from __future__ import annotations
 
-from typing import Dict
+from typing import Dict, Optional
 
+import numpy as np
 import torch
 from torch import Tensor
 
 from src.renderer.renderer import Renderer
 from src.renderer.util import batch_orth_proj, face_vertices
+
+SMIRK_IMAGE_SIZE = 224
+SMIRK_ALBEDO_GRAY = 180.0 / 255.0
+NDC_SIGNS = (1.0, -1.0, -1.0)
+DEFAULT_CAMERA_EXTENT = 1.6
+INTERNAL_MOUTH_GROUPS = ('mouth_sock', 'tongue', 'gums', 'teeth')
+
+
+def build_skin_exterior_mask(
+    model: object,
+    exclude_eyes: bool = True,
+    exclude_ears: bool = True,
+) -> np.ndarray:
+    """Return a boolean mask over GNM vertices for exterior facial skin.
+
+    Excludes internal oral cavity groups (mouth sock, tongue, gums, teeth)
+    and optionally eyes and ears.
+    """
+    mask = np.asarray(model.vertex_group('skin_exterior')) > 0.5
+    excluded = list(INTERNAL_MOUTH_GROUPS)
+    if exclude_eyes:
+        excluded.append('eyes')
+    if exclude_ears:
+        excluded.append('ears')
+    for group_name in excluded:
+        mask &= np.asarray(model.vertex_group(group_name)) < 0.5
+    return mask
+
+
+def compute_neutral_camera(
+    model: object,
+    vertex_ids: Optional[Tensor] = None,
+    extent: float = DEFAULT_CAMERA_EXTENT,
+) -> Tensor:
+    """Compute a fixed orthographic camera ``[scale, tx, ty]`` framing neutral GNM vertices.
+
+    Derived solely from the neutral template so framing never depends on
+    predicted pose or expression.
+    """
+    neutral = model.template_vertex_positions.detach()
+    if vertex_ids is not None:
+        neutral = neutral[vertex_ids]
+    low = neutral.amin(dim=0)
+    high = neutral.amax(dim=0)
+    center = 0.5 * (low + high)
+    span_xy = (high - low)[:2].max()
+    if float(span_xy) <= 0.0:
+        raise ValueError('Neutral GNM vertex region has degenerate XY span')
+    scale = extent / span_xy
+    return torch.stack([scale, -center[0], -center[1]])
 
 
 class GNMRenderer(Renderer):
@@ -26,7 +77,7 @@ class GNMRenderer(Renderer):
     def __init__(self, model: object) -> None:
         """Build the truncated ``hockey_mask`` face mesh buffers from a loaded GNM model."""
         torch.nn.Module.__init__(self)
-        self.image_size = 224
+        self.image_size = SMIRK_IMAGE_SIZE
 
         keep = torch.as_tensor(model.vertex_group('hockey_mask')) > 0.5
         vertex_ids = torch.nonzero(keep, as_tuple=False).flatten()
@@ -37,13 +88,14 @@ class GNMRenderer(Renderer):
         remap = torch.full((keep.numel(),), -1, dtype=torch.long, device=vertex_ids.device)
         remap[vertex_ids] = torch.arange(len(vertex_ids), device=vertex_ids.device)
         compact_faces = remap[all_faces[face_mask]][None]
-        assert compact_faces.numel() and compact_faces.min() >= 0
+        if compact_faces.numel() == 0 or int(compact_faces.min()) < 0:
+            raise ValueError('GNM hockey_mask produced an empty or invalid triangle buffer')
 
         self.register_buffer('vertex_ids', vertex_ids)
         self.register_buffer('faces', compact_faces)
 
         # Match SMIRK's neutral gray (180/255) vertex albedo for frozen translator compatibility.
-        albedo = torch.full((1, len(vertex_ids), 3), 180.0 / 255.0, device=vertex_ids.device)
+        albedo = torch.full((1, len(vertex_ids), 3), SMIRK_ALBEDO_GRAY, device=vertex_ids.device)
         self.register_buffer('face_colors', face_vertices(albedo, compact_faces))
 
         # Mesh is already truncated to GNM's hockey_mask, so disable superclass FLAME masking.
@@ -67,7 +119,7 @@ class GNMRenderer(Renderer):
             ``transformed_vertices`` ``(B, 17821, 3)``, and any projected landmark keys.
         """
         # Flip Y and Z to match SMIRK's PyTorch3D NDC camera convention.
-        ndc_signs = vertices.new_tensor([1.0, -1.0, -1.0])
+        ndc_signs = vertices.new_tensor(NDC_SIGNS)
         projected = batch_orth_proj(vertices, cam_params) * ndc_signs
 
         rendered = self.render(

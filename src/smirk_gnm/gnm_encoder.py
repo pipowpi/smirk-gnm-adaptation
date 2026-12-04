@@ -8,6 +8,14 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
+SHAPE_BACKBONE = 'tf_mobilenetv3_large_minimal_100'
+EXPRESSION_BACKBONE = 'tf_mobilenetv3_large_minimal_100'
+POSE_BACKBONE = 'tf_mobilenetv3_small_minimal_100'
+POSE_OUTPUT_DIM = 6
+HEAD_INIT_STD = 1e-4
+LOG_SCALE_BOUND = 2.0
+SMIRK_BRANCH_NAMES = ('pose_encoder', 'shape_encoder', 'expression_encoder')
+
 
 class EncoderBranch(nn.Module):
     """Single MobileNetV3 feature extractor followed by global average pooling and a linear head."""
@@ -18,7 +26,7 @@ class EncoderBranch(nn.Module):
         in_channels = self.encoder.feature_info[-1]['num_chs']
         self.head = nn.Linear(in_channels, output_dim)
         # Near-zero head init keeps initial predictions close to the neutral template.
-        nn.init.normal_(self.head.weight, std=1e-4)
+        nn.init.normal_(self.head.weight, std=HEAD_INIT_STD)
         nn.init.zeros_(self.head.bias)
 
     def forward(self, image: Tensor) -> Tensor:
@@ -50,9 +58,9 @@ class GNMEncoder(nn.Module):
         self.num_joints: int = model.num_joints
         self.head_joint: int = list(model.joint_names).index('head')
 
-        self.shape_encoder = EncoderBranch('tf_mobilenetv3_large_minimal_100', self.identity_dim)
-        self.expression_encoder = EncoderBranch('tf_mobilenetv3_large_minimal_100', self.expression_dim)
-        self.pose_encoder = EncoderBranch('tf_mobilenetv3_small_minimal_100', 6)
+        self.shape_encoder = EncoderBranch(SHAPE_BACKBONE, self.identity_dim)
+        self.expression_encoder = EncoderBranch(EXPRESSION_BACKBONE, self.expression_dim)
+        self.pose_encoder = EncoderBranch(POSE_BACKBONE, POSE_OUTPUT_DIM)
         self.register_buffer('initial_camera', initial_camera.detach().reshape(1, 3))
 
     def load_smirk_backbones(self, checkpoint: Dict[str, Tensor]) -> Dict[str, int]:
@@ -64,15 +72,19 @@ class GNMEncoder(nn.Module):
         Returns:
             Mapping from branch name to number of loaded parameter tensors.
         """
-        report: Dict[str, int] = {}
-        for name in ('pose_encoder', 'shape_encoder', 'expression_encoder'):
-            prefix = f'smirk_encoder.{name}.encoder.'
-            weights = {k[len(prefix):]: v for k, v in checkpoint.items() if k.startswith(prefix)}
+        loaded_counts: Dict[str, int] = {}
+        for branch_name in SMIRK_BRANCH_NAMES:
+            prefix = f'smirk_encoder.{branch_name}.encoder.'
+            weights = {
+                key[len(prefix):]: value
+                for key, value in checkpoint.items()
+                if key.startswith(prefix)
+            }
             if not weights:
                 raise ValueError(f'Missing checkpoint backbone weights for prefix: {prefix}')
-            getattr(self, name).encoder.load_state_dict(weights, strict=True)
-            report[name] = len(weights)
-        return report
+            getattr(self, branch_name).encoder.load_state_dict(weights, strict=True)
+            loaded_counts[branch_name] = len(weights)
+        return loaded_counts
 
     def forward(self, image: Tensor) -> Dict[str, Tensor]:
         """Predict GNM parameters and camera from ``(B, 3, 224, 224)`` RGB images.
@@ -95,7 +107,8 @@ class GNMEncoder(nn.Module):
         rotations[:, self.head_joint] = pose[:, :3]
 
         # Bounded log-scale residual guarantees positive, numerically stable orthographic scale.
-        scale = self.initial_camera[:, :1] * torch.exp(2.0 * torch.tanh(pose[:, 3:4] / 2.0))
+        log_scale = LOG_SCALE_BOUND * torch.tanh(pose[:, 3:4] / LOG_SCALE_BOUND)
+        scale = self.initial_camera[:, :1] * torch.exp(log_scale)
         camera = torch.cat([scale, self.initial_camera[:, 1:] + pose[:, 4:6]], dim=1)
 
         return {

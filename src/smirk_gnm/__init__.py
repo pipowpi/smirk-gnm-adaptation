@@ -2,6 +2,7 @@
 
 Submodules:
     - ``smirk_gnm.env``: Environment path resolution and Git provenance (stdlib only).
+    - ``smirk_gnm.heatmap``: Pure-stdlib PNG I/O and FLAME vs. GNM error heatmaps.
     - ``smirk_gnm.geometry``: Pure PyTorch/NumPy mesh and alignment utilities.
     - ``smirk_gnm.gnm_encoder``: MobileNetV3-based GNM parameter encoder.
     - ``smirk_gnm.gnm_renderer``: Standalone GNM ``hockey_mask`` adapter for SMIRK's renderer.

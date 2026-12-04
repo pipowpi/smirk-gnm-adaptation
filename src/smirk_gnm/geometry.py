@@ -55,16 +55,27 @@ def similarity(
     Returns:
         Tuple ``(scale, rotation, translation)`` with shapes ``(), (3, 3), (3,)``.
     """
-    x = np.asarray(source, dtype=np.float64)
-    y = np.asarray(target, dtype=np.float64)
-    xc, yc = x - x.mean(axis=0), y - y.mean(axis=0)
-    u, singular_vals, vt = np.linalg.svd(xc.T @ yc)
+    source_pts = np.asarray(source, dtype=np.float64)
+    target_pts = np.asarray(target, dtype=np.float64)
+    source_mean = source_pts.mean(axis=0)
+    target_mean = target_pts.mean(axis=0)
+    centered_source = source_pts - source_mean
+    centered_target = target_pts - target_mean
 
-    fix = np.eye(3)
-    fix[2, 2] = np.sign(np.linalg.det(vt.T @ u.T))
-    rotation = vt.T @ fix @ u.T
-    scale = float(np.sum(singular_vals * np.diag(fix)) / np.sum(xc * xc)) if scaling else 1.0
-    translation = y.mean(axis=0) - scale * (x.mean(axis=0) @ rotation.T)
+    left_singular, singular_vals, right_singular_t = np.linalg.svd(centered_source.T @ centered_target)
+    reflection_fix = np.eye(3)
+    reflection_fix[2, 2] = np.sign(np.linalg.det(right_singular_t.T @ left_singular.T))
+    rotation = right_singular_t.T @ reflection_fix @ left_singular.T
+
+    if scaling:
+        source_energy = float(np.sum(centered_source * centered_source))
+        if source_energy <= 0.0:
+            raise ValueError('Cannot estimate scale from zero-variance source points')
+        scale = float(np.sum(singular_vals * np.diag(reflection_fix)) / source_energy)
+    else:
+        scale = 1.0
+
+    translation = target_mean - scale * (source_mean @ rotation.T)
     return scale, rotation, translation
 
 

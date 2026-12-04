@@ -73,5 +73,5 @@ def git_metadata(repo_dir: Optional[Path] = None) -> Dict[str, object]:
             ['git', 'status', '--porcelain'], cwd=cwd, text=True, stderr=subprocess.DEVNULL
         ).strip())
         return {'commit': commit, 'branch': branch, 'dirty': dirty}
-    except Exception:
+    except (subprocess.SubprocessError, OSError):
         return {'commit': None, 'branch': None, 'dirty': None}
