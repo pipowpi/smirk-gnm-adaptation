@@ -86,7 +86,15 @@ Evaluated with standalone `hockey_mask` rendering (no FLAME 2D silhouette clippi
 | `02_test_image2` | `0.9689` | `0.01240` | `0.01497` | `0.01521` |
 | `03_skarsgard_frame74` | `0.9640` | `0.00919` | `0.00748` | `0.00792` |
 
-These metrics are single-image overfit diagnostics verifying renderer and translator compatibility rather than a trained converter. `diff_heatmap.png` amplifies pixel differences by `6x` for inspection.
+These metrics are single-image overfit diagnostics verifying renderer and translator compatibility rather than a trained converter.
+
+**Side-by-side renders and frozen `SmirkGenerator` reconstructions** (Input, FLAME render, GNM `hockey_mask` render, FLAME reconstruction, GNM reconstruction):
+
+![Phase 1 standalone hockey_mask comparison](docs/results/phase1_hockey_mask/comparison.png)
+
+**Error heatmap (6x gain)** (FLAME render, GNM render, signed render diff with red = GNM brighter and blue = FLAME brighter, absolute reconstruction diff):
+
+![Phase 1 FLAME vs GNM error heatmap](docs/results/phase1_hockey_mask/diff_heatmap.png)
 
 ## Releases
 
