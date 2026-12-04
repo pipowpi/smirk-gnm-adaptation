@@ -28,6 +28,7 @@ DIAGNOSTIC_EXTENT = 1.6
 
 
 def parse_args() -> argparse.Namespace:
+    """Parse CLI arguments for the standalone GNM render smoke check."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--gnm-repo', required=True)
     parser.add_argument('--model', required=True)
@@ -37,6 +38,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def build_diagnostic_renderer(device: torch.device) -> MeshRenderer:
+    """Create a fixed orthographic SoftPhong PyTorch3D renderer for gradient checks."""
     rotation, offset = look_at_view_transform(dist=3, elev=0, azim=0, device=device)
     cameras = FoVOrthographicCameras(device=device, R=rotation, T=offset)
     raster_settings = RasterizationSettings(
@@ -56,6 +58,7 @@ def build_diagnostic_renderer(device: torch.device) -> MeshRenderer:
 
 
 def verify_parameter_gradients(named_params: Dict[str, torch.Tensor]) -> Dict[str, Dict[str, float]]:
+    """Confirm every GNM parameter group received finite, non-zero image gradients."""
     gradients: Dict[str, Dict[str, float]] = {}
     for name, tensor in named_params.items():
         grad = tensor.grad
@@ -69,6 +72,7 @@ def verify_parameter_gradients(named_params: Dict[str, torch.Tensor]) -> Dict[st
 
 
 def main() -> None:
+    """Render the neutral GNM head and verify backward gradient flow to all parameters."""
     args = parse_args()
     sys.path.insert(0, str(Path(args.gnm_repo).resolve()))
     from gnm.shape import gnm_pytorch

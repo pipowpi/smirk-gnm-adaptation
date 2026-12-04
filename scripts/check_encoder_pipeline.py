@@ -15,6 +15,7 @@ IMAGE_SIZE = 224
 
 
 def parse_args() -> argparse.Namespace:
+    """Parse CLI arguments for the end-to-end GNMEncoder gradient connectivity check."""
     parser = argparse.ArgumentParser(description=__doc__)
     for option in ('gnm-repo', 'smirk-repo', 'model', 'checkpoint', 'image', 'output'):
         parser.add_argument(f'--{option}', required=True)
@@ -23,6 +24,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def load_resized_rgb_tensor(image_path: str, device: torch.device) -> torch.Tensor:
+    """Load an RGB image resized to 224x224 in [0, 1] as a ``(1, 3, 224, 224)`` tensor."""
     # Diagnostic resize only, not the production landmark-centered crop.
     pixels = np.array(Image.open(image_path).convert('RGB').resize((IMAGE_SIZE, IMAGE_SIZE))).copy()
     return (torch.from_numpy(pixels).permute(2, 0, 1)[None].float() / 255.0).to(device)
@@ -32,6 +34,7 @@ def collect_branch_gradients(
     encoder: torch.nn.Module,
     branch_names: Iterable[str],
 ) -> Dict[str, Dict[str, float]]:
+    """Verify finite non-zero gradients on both head and backbone weights for each encoder branch."""
     gradients: Dict[str, Dict[str, float]] = {}
     for branch_name in branch_names:
         branch = getattr(encoder, branch_name)
@@ -51,6 +54,7 @@ def collect_branch_gradients(
 
 
 def main() -> None:
+    """Run a forward and backward pass through GNMEncoder, GNM, and GNMRenderer."""
     args = parse_args()
     sys.path[:0] = [
         args.gnm_repo,

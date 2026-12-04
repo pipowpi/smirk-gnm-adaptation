@@ -97,6 +97,7 @@ def read_png_rgb(path: Path) -> Tuple[int, int, List[bytearray]]:
 
 
 def _pack_png_chunk(chunk_type: bytes, payload: bytes) -> bytes:
+    """Serialize one PNG chunk with big-endian length prefix and CRC-32 trailer."""
     crc = zlib.crc32(chunk_type + payload) & 0xFFFFFFFF
     return struct.pack('>I', len(payload)) + chunk_type + payload + struct.pack('>I', crc)
 
@@ -125,6 +126,7 @@ def signed_render_diff_rgb(
     """Map signed grayscale render difference ``(gnm - flame) * gain`` to blue/white/red."""
     flame_gray = sum(flame_rgb) / 3.0
     gnm_gray = sum(gnm_rgb) / 3.0
+    # Distinguish shared empty background from zero-error foreground (white).
     if flame_gray == 0.0 and gnm_gray == 0.0:
         return BACKGROUND_DIFF_RGB
 

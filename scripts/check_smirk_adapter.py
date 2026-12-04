@@ -14,6 +14,7 @@ IMAGE_SIZE = 224
 
 
 def parse_args() -> argparse.Namespace:
+    """Parse CLI arguments for the GNM-to-SMIRK renderer adapter check."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--gnm-repo', required=True)
     parser.add_argument('--smirk-repo', required=True)
@@ -24,6 +25,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def collect_gradient_norms(named_tensors: Dict[str, torch.Tensor]) -> Dict[str, float]:
+    """Validate finite non-zero gradients across GNM and camera tensors and return L2 norms."""
     norms: Dict[str, float] = {}
     for name, tensor in named_tensors.items():
         if tensor.grad is None or not torch.isfinite(tensor.grad).all():
@@ -36,6 +38,7 @@ def collect_gradient_norms(named_tensors: Dict[str, torch.Tensor]) -> Dict[str, 
 
 
 def main() -> None:
+    """Verify GNMRenderer produces valid SMIRK-format renders and gradients without mutating vertices."""
     args = parse_args()
     sys.path[:0] = [
         args.gnm_repo,

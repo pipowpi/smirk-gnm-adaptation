@@ -93,18 +93,22 @@ class CorrespondencePairs:
 
 
 def to_numpy(tensor: torch.Tensor) -> np.ndarray:
+    """Detach a PyTorch tensor and convert it to a CPU NumPy array."""
     return tensor.detach().cpu().numpy()
 
 
 def to_float_tensor(values: Any) -> torch.Tensor:
+    """Convert an array-like object to a float32 PyTorch tensor."""
     return torch.as_tensor(values, dtype=torch.float32)
 
 
 def write_json(path: Path, payload: Any) -> None:
+    """Write a JSON payload with 2-space indentation and a trailing newline."""
     path.write_text(json.dumps(payload, indent=2) + '\n')
 
 
 def load_flame_params(path: Path) -> Dict[str, torch.Tensor]:
+    """Load and validate saved FLAME parameter arrays from an ``.npz`` file."""
     data = np.load(path)
     params: Dict[str, torch.Tensor] = {}
     for key, expected_dim in FLAME_PARAM_DIMS:
@@ -233,6 +237,7 @@ class FitterV2:
         use_lip_contact: bool = True,
         expression_detail: bool = True,
     ) -> None:
+        """Configure Stage 1 (identity/alignment) and Stage 2 (expression) fitting weights."""
         self.flame = flame
         self.gnm = gnm
         self.identity_steps = identity_steps
@@ -497,6 +502,7 @@ class FitterV2:
         trans_delta = torch.nn.Parameter(torch.zeros(3))
 
         def current_alignment() -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            # Clamp log-scale residual so alignment refinement cannot absorb shape scale.
             eff_scale = base_scale * torch.exp(log_scale.clamp(-0.2, 0.2))
             eff_rot = so3_exp(rot_delta) @ base_rot_t
             eff_trans = base_trans_t + trans_delta
@@ -527,6 +533,7 @@ class FitterV2:
             initial_verts,
         )
 
+        # Penalize high-frequency identity tail components more strongly to prevent overfitting.
         prior_weights = torch.ones(self.head_dims)
         if self.fine_dims > 0:
             prior_weights[self.coarse_dims:] = self.tail_prior_mult
@@ -846,6 +853,7 @@ class FitterV2:
 
 
 def build_gnm_face_colors(gnm: object, faces: torch.Tensor) -> torch.Tensor:
+    """Build SMIRK's neutral gray (180/255) per-face vertex color tensor for GNM."""
     from src.renderer.util import face_vertices
 
     colors = torch.full((1, len(gnm.template_vertex_positions), 3), SMIRK_ALBEDO_GRAY)
@@ -1024,6 +1032,7 @@ def render_refine_stage3(
             + (expr - expr0).square().mean()
             + (rot - rot0).square().mean()
         )
+        # Penalize landmark drift above the Stage 2 fit so shading refinement stays geometrically anchored.
         drift_penalty = torch.relu(lmk_mse - initial_lmk)
         region_errs = {
             name: (lm[:, idx] - target_lm[:, idx]).norm(dim=-1).mean()
@@ -1124,6 +1133,7 @@ def crop_face_image(path: Path, run_mediapipe: Any) -> Tuple[torch.Tensor, np.nd
 
 
 def save_rgb_tensor(path: Path, tensor: torch.Tensor) -> None:
+    """Save a ``(1, 3, H, W)`` float tensor in ``[0, 1]`` as an 8-bit RGB PNG."""
     pixels = to_numpy(tensor)[0].transpose(1, 2, 0)
     Image.fromarray(np.uint8(np.clip(pixels, 0.0, 1.0) * 255.0)).save(path)
 
@@ -1264,6 +1274,7 @@ def resolve_checkpoint_path(smirk_repo: Path, explicit: Optional[Path]) -> Path:
 
 
 def parse_args() -> argparse.Namespace:
+    """Parse CLI flags for single-image FLAME-to-GNM fitting and translator evaluation."""
     defaults = resolve_project_paths()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--smirk', type=Path, default=defaults['smirk_repo'])
@@ -1304,6 +1315,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def resolve_sample_images(smirk_repo: Path, output_dir: Path, explicit_images: Optional[List[Path]]) -> List[Path]:
+    """Return user-specified image paths or extract the default 3-sample SMIRK benchmark set."""
     if explicit_images is not None:
         return [path.resolve() for path in explicit_images]
     sources = [smirk_repo / 'samples/test_image1.png', smirk_repo / 'samples/test_image2.png']
@@ -1320,6 +1332,7 @@ def resolve_sample_images(smirk_repo: Path, output_dir: Path, explicit_images: O
 
 
 def save_comparison_sheet(output_dir: Path, completed: Sequence[Dict[str, Any]]) -> None:
+    """Assemble a 5-column side-by-side contact sheet across all completed samples."""
     labels = ('Input', 'FLAME render', 'GNM render', 'FLAME reconstruction', 'GNM reconstruction')
     files = ('input', 'flame_render', 'gnm_render', 'flame_reconstruction', 'gnm_reconstruction')
     row_height = SMIRK_IMAGE_SIZE + 30
@@ -1338,6 +1351,7 @@ def save_comparison_sheet(output_dir: Path, completed: Sequence[Dict[str, Any]])
 
 
 def main() -> None:
+    """Run single-image FLAME-to-GNM fitting, optional Stage 3 render refinement, and translator evaluation."""
     args = parse_args()
     args.out = args.out.resolve()
     args.out.mkdir(parents=True, exist_ok=True)

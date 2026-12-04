@@ -21,6 +21,7 @@ class EncoderBranch(nn.Module):
     """Single MobileNetV3 feature extractor followed by global average pooling and a linear head."""
 
     def __init__(self, backbone_name: str, output_dim: int) -> None:
+        """Build a MobileNetV3 feature extractor with a near-zero linear projection head."""
         super().__init__()
         self.encoder = timm.create_model(backbone_name, pretrained=False, features_only=True)
         in_channels = self.encoder.feature_info[-1]['num_chs']

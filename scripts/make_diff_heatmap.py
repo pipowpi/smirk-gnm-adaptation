@@ -12,6 +12,7 @@ from smirk_gnm.heatmap import build_diff_heatmap
 
 
 def parse_args() -> argparse.Namespace:
+    """Parse CLI flags for the FLAME vs. GNM error heatmap generator."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         '--run-dir',
@@ -35,6 +36,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
+    """Generate the 4-column FLAME vs. GNM error heatmap PNG for a run directory."""
     args = parse_args()
     try:
         output_path = build_diff_heatmap(args.run_dir, gain=args.gain, output_path=args.out)

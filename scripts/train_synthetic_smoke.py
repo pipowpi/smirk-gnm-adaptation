@@ -19,6 +19,7 @@ REGULARIZATION_WEIGHT = 1e-4
 
 
 def parse_args() -> argparse.Namespace:
+    """Parse CLI arguments for the CUDA synthetic landmark optimizer smoke test."""
     parser = argparse.ArgumentParser(description=__doc__)
     for option in ('gnm-repo', 'smirk-repo', 'model', 'checkpoint', 'output'):
         parser.add_argument(f'--{option}', required=True)
@@ -34,6 +35,7 @@ def make_synthetic_target(
     device: torch.device,
     landmark_type: object,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Synthesize one rendered GNM image and its projected 2D landmarks as a smoke-test target."""
     target_params: Dict[str, torch.Tensor] = {
         'identity': torch.randn(1, model.identity_dim, device=device) * SYNTHETIC_IDENTITY_STD,
         'expression': torch.zeros(1, model.expression_dim, device=device),
@@ -48,6 +50,7 @@ def make_synthetic_target(
 
 
 def main() -> None:
+    """Verify that Adam steps on GNMEncoder heads reduce synthetic landmark MSE on GPU."""
     args = parse_args()
     if not torch.cuda.is_available():
         raise RuntimeError('CUDA required, no CPU fallback')
