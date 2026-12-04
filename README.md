@@ -23,9 +23,9 @@ The adaptation proceeds in two phases:
 
 ```text
 smirk-gnm/
-├── src/smirk_gnm/        # Core modules (env.py, geometry.py, gnm_encoder.py, gnm_renderer.py)
+├── src/smirk_gnm/        # Core modules (env.py, geometry.py, gnm_encoder.py, gnm_renderer.py, heatmap.py)
 ├── scripts/              # CLI entrypoints (fit_single.py, make_diff_heatmap.py, smoke checks)
-├── tests/                # Unit tests (test_env.py, test_geometry.py)
+├── tests/                # Unit tests (test_env.py, test_geometry.py, test_heatmap.py)
 ├── configs/              # Environment path template (env.example)
 ├── patches/              # Optional upstream patch (smirk_working_tree.patch)
 ├── docs/results/         # Curated milestone figures and summary.json files
@@ -89,6 +89,7 @@ These metrics are single-image overfit diagnostics verifying renderer and transl
 
 ## Releases
 
+- **`v0.2.0`**: Behavior-preserving clean-code refactor across `src/smirk_gnm/` and `scripts/`. Added shared neutral-camera and skin-mask helpers in `gnm_renderer.py`, extracted pure-stdlib PNG and heatmap logic into `heatmap.py`, decomposed `fit_single.py` and diagnostic scripts into smaller typed helpers with explicit validation, and added `tests/test_heatmap.py` (byte-identical heatmap output verified).
 - **`v0.1-phase1-hockey-mask`** (`9846b9c`): Initial repository release establishing standalone GNM `hockey_mask` fitting (`fit_single.py`), 6x error visualization (`make_diff_heatmap.py`), the `GNMEncoder` and `GNMRenderer` scaffold, and Phase 1 compatibility benchmarks (`0.962` to `0.969` silhouette IoU, `0.0092` to `0.0133` face MAE vs. FLAME).
 
 ## Git Workflow
