@@ -24,9 +24,9 @@ The adaptation proceeds in two phases:
 ```text
 smirk-gnm/
 ├── src/smirk_gnm/        # Core modules (env.py, geometry.py, gnm_encoder.py, gnm_renderer.py)
-├── scripts/              # CLI entrypoints (fit_single.py, make_diff_heatmap.py, smoke checks, server_probe.sh)
+├── scripts/              # CLI entrypoints (fit_single.py, make_diff_heatmap.py, smoke checks)
 ├── tests/                # Unit tests (test_env.py, test_geometry.py)
-├── configs/              # Environment templates for macOS and NFS GPU cluster
+├── configs/              # Environment path template (env.example)
 ├── patches/              # Optional upstream patch (smirk_working_tree.patch)
 ├── docs/results/         # Curated milestone figures and summary.json files
 ├── pyproject.toml
@@ -45,31 +45,22 @@ Upstream repositories, model weights, and datasets are kept outside this reposit
 
 Required local assets (untracked): `SMIRK_em1.pt`, `assets/FLAME2020/generic_model_numpy.pkl`, `assets/face_landmarker.task`, and `gnm_head.npz`.
 
-## Setup
+## Usage
 
+**Unit tests:**
 ```bash
-pip install -e .
-cp configs/mac_local.env.example .env      # or configs/cluster_nfs.env.example on the GPU cluster
 python -m unittest discover -s tests -v
 ```
 
-`smirk_gnm.env.resolve_project_paths()` resolves paths in order: OS environment variables, then `.env`, then local defaults. On the GPU cluster, store datasets, environments, and run outputs under `/nfs/<server>/add_disk0/<user>/` (or `add_disk1`) within quota (~100 GB). Run `cd` directly into the target NFS directory first to trigger automount.
-
-## Usage
-
 **Phase 1 standalone `hockey_mask` fit and error map:**
 ```bash
-MPLCONFIGDIR=/tmp/smirk-mpl-debug python scripts/fit_single.py \
-  --hockey-mask \
-  --out outputs/phase1_hockey_mask
-
+python scripts/fit_single.py --hockey-mask --out outputs/phase1_hockey_mask
 python scripts/make_diff_heatmap.py --run-dir outputs/phase1_hockey_mask --gain 6.0
 ```
 Common options: `--images <paths>`, `--params <file.npz>`, `--render-refine-steps <N>` (default `100`), `--head-dims <N>` (default `170`).
 
-**Phase 2 GPU pre-flight validation:**
+**Phase 2 encoder forward/backward smoke check:**
 ```bash
-bash scripts/server_probe.sh
 python scripts/check_encoder_pipeline.py \
   --gnm-repo "$GNM_REPO" --smirk-repo "$SMIRK_REPO" \
   --model "$GNM_MODEL" --checkpoint "$SMIRK_CHECKPOINT" \
@@ -102,7 +93,7 @@ These metrics are single-image overfit diagnostics verifying renderer and transl
 
 ## Git Workflow
 
-- **Object format**: Uses `sha256` hashing (requires Git >= 2.42 on both macOS and cluster nodes).
+- **Object format**: Uses `sha256` hashing (requires Git >= 2.42).
 - **Branches and checks**: Keep `main` runnable. Develop on focused feature branches and run `python -m unittest discover -s tests -v` before merging.
 - **Artifact policy**: Do not commit `outputs/`, checkpoints, meshes, `.npz` dumps, archives, or `.env`.
 - **Release tracking**: Document every new tag's scope and changes under **Releases** above. Do not move pushed tags.

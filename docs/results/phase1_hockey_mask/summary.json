@@ -3,7 +3,7 @@
   "samples": [
     {
       "sample": "01_test_image1",
-      "source": "/Users/GopiSBU/Courses/CSE 527 - Intro to Computer Vision/Course Project/smirk/samples/test_image1.png",
+      "source": "smirk/samples/test_image1.png",
       "status": "completed",
       "fit": {
         "version": "fit_pipeline_v2",
@@ -123,7 +123,7 @@
     },
     {
       "sample": "02_test_image2",
-      "source": "/Users/GopiSBU/Courses/CSE 527 - Intro to Computer Vision/Course Project/smirk/samples/test_image2.png",
+      "source": "smirk/samples/test_image2.png",
       "status": "completed",
       "fit": {
         "version": "fit_pipeline_v2",
@@ -243,7 +243,7 @@
     },
     {
       "sample": "03_skarsgard_frame74",
-      "source": "/Users/GopiSBU/Documents/ChatGPT/Computer Vision Projects/flame_gnm_fitting/outputs/pipeline_v2_hockey/skarsgard_frame74.png",
+      "source": "smirk/samples/skarsgard_frame74.png",
       "status": "completed",
       "fit": {
         "version": "fit_pipeline_v2",
@@ -362,6 +362,6 @@
       }
     }
   ],
-  "checkpoint": "/Users/GopiSBU/Courses/CSE 527 - Intro to Computer Vision/Course Project/smirk/pretrained_models/SMIRK_em1.pt",
+  "checkpoint": "smirk/pretrained_models/SMIRK_em1.pt",
   "checkpoint_sha256": "26b234e3cc31a5de226bcba4321bb5d7343a2ad48234c028b57a1c2f8c2d22d0"
 }

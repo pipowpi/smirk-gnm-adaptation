@@ -18,14 +18,14 @@ class TestEnvHelpers(unittest.TestCase):
             env_file = Path(tmp) / '.env'
             env_file.write_text(
                 '# comment\n'
-                'NFS_ROOT="/nfs/bigiris/add_disk0/user"\n'
-                'SMIRK_REPO="$NFS_ROOT/smirk"\n'
-                'GNM_MODEL=\'$NFS_ROOT/gnm_head.npz\'\n'
+                'PROJECT_ROOT="/data/project"\n'
+                'SMIRK_REPO="$PROJECT_ROOT/smirk"\n'
+                'GNM_MODEL=\'$PROJECT_ROOT/gnm_head.npz\'\n'
             )
             parsed = load_env_file(env_file)
-            self.assertEqual(parsed['NFS_ROOT'], '/nfs/bigiris/add_disk0/user')
-            self.assertEqual(parsed['SMIRK_REPO'], '/nfs/bigiris/add_disk0/user/smirk')
-            self.assertEqual(parsed['GNM_MODEL'], '/nfs/bigiris/add_disk0/user/gnm_head.npz')
+            self.assertEqual(parsed['PROJECT_ROOT'], '/data/project')
+            self.assertEqual(parsed['SMIRK_REPO'], '/data/project/smirk')
+            self.assertEqual(parsed['GNM_MODEL'], '/data/project/gnm_head.npz')
 
     def test_resolve_project_paths_respects_env_override(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

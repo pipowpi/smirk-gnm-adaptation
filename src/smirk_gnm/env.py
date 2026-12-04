@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Dict, Optional
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-_DEFAULT_COURSE_DIR = Path('/Users/GopiSBU/Courses/CSE 527 - Intro to Computer Vision/Course Project')
+_DEFAULT_EXTERNAL_DIR = REPO_ROOT.parent
 
 
 def load_env_file(env_path: Optional[Path] = None) -> Dict[str, str]:
@@ -47,8 +47,8 @@ def resolve_project_paths(env_path: Optional[Path] = None) -> Dict[str, Path]:
         raw = os.environ.get(key) or file_env.get(key)
         return Path(os.path.expanduser(raw)) if raw else default
 
-    smirk_repo = get_path('SMIRK_REPO', _DEFAULT_COURSE_DIR / 'smirk')
-    gnm_repo = get_path('GNM_REPO', _DEFAULT_COURSE_DIR / 'gnm')
+    smirk_repo = get_path('SMIRK_REPO', _DEFAULT_EXTERNAL_DIR / 'smirk')
+    gnm_repo = get_path('GNM_REPO', _DEFAULT_EXTERNAL_DIR / 'gnm')
     gnm_model = get_path('GNM_MODEL', Path.home() / '.cache/gnm/models/v3_0/gnm_head.npz')
     smirk_ckpt = get_path('SMIRK_CHECKPOINT', smirk_repo / 'pretrained_models/SMIRK_em1.pt')
     return {
