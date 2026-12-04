@@ -14,10 +14,10 @@ def main():
         p.add_argument('--' + name, required=True)
     p.add_argument('--device', choices=['cpu', 'cuda'], default='cuda')
     a = p.parse_args()
-    sys.path[:0] = [a.gnm_repo, a.smirk_repo]
+    sys.path[:0] = [a.gnm_repo, a.smirk_repo, str(Path(__file__).resolve().parents[1] / 'src')]
     from gnm.shape import gnm_pytorch
-    from gnm_renderer import GNMRenderer
-    from gnm_encoder import GNMEncoder
+    from smirk_gnm.gnm_renderer import GNMRenderer
+    from smirk_gnm.gnm_encoder import GNMEncoder
     torch.set_num_threads(4)
     torch.manual_seed(123)
     device = torch.device(a.device)
