@@ -32,14 +32,17 @@ def build_skin_exterior_mask(
     Excludes internal oral cavity groups (mouth sock, tongue, gums, teeth)
     and optionally eyes and ears.
     """
-    mask = np.asarray(model.vertex_group('skin_exterior')) > 0.5
+    def _group_cpu(name: str) -> np.ndarray:
+        return torch.as_tensor(model.vertex_group(name)).detach().cpu().numpy()
+
+    mask = _group_cpu('skin_exterior') > 0.5
     excluded = list(INTERNAL_MOUTH_GROUPS)
     if exclude_eyes:
         excluded.append('eyes')
     if exclude_ears:
         excluded.append('ears')
     for group_name in excluded:
-        mask &= np.asarray(model.vertex_group(group_name)) < 0.5
+        mask &= _group_cpu(group_name) < 0.5
     return mask
 
 
