@@ -232,9 +232,8 @@ def main() -> None:
     from smirk_gnm.gnm_encoder import GNMEncoder
     from smirk_gnm.gnm_renderer import GNMRenderer, compute_neutral_camera
 
+    # GNM is a dataclass-based module whose weights are never passed to the optimizer.
     gnm = gnm_pytorch.GNM.from_custom_file(str(args.gnm_model.resolve())).to(device).eval()
-    for param in gnm.parameters():
-        param.requires_grad_(False)
     landmark_type = gnm_pytorch.GNMLandmarksType.HEAD_SPARSE_68
 
     gnm_renderer = GNMRenderer(gnm).to(device).eval()
