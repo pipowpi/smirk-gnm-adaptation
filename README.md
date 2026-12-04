@@ -4,19 +4,19 @@ This repository adapts [SMIRK](https://github.com/georgeretsi/smirk) to use Goog
 
 ## Background
 
-- **SMIRK** (Retsinas et al., CVPR 2024 — [arXiv:2404.04104](https://arxiv.org/abs/2404.04104), [CVPR](https://cvpr.thecvf.com/virtual/2024/poster/31174), [code](https://github.com/georgeretsi/smirk)): Reconstructs 3D facial expressions by pairing a MobileNetV3 encoder with a neural translator (`SmirkGenerator`) conditioned on a monochrome rendered mesh and sparsely sampled input pixels, trained with expression-cycle consistency.
-- **FLAME** (Li et al., SIGGRAPH Asia 2017 — [paper](https://download.is.tue.mpg.de/flame/flame_paper.pdf), [project](https://flame.is.tue.mpg.de/)): SMIRK's default 3D head model (5,023 vertices, 4 joints, linear shape and expression blendshapes with linear blend skinning).
-- **GNM Head** (Ploumpis et al., 2026 — [code](https://github.com/google/GNM), [documentation](https://github.com/google/GNM/blob/main/gnm/shape/README.md)): Apache 2.0 statistical head model (17,821 vertices, 35,324 triangles, 253 identity and 383 expression components, 4 joints, including eyes, teeth, and tongue).
+- **SMIRK** (Retsinas et al., CVPR 2024: [arXiv:2404.04104](https://arxiv.org/abs/2404.04104), [CVPR](https://cvpr.thecvf.com/virtual/2024/poster/31174), [code](https://github.com/georgeretsi/smirk)): Reconstructs 3D facial expressions by pairing a MobileNetV3 encoder with a neural translator (`SmirkGenerator`) conditioned on a monochrome rendered mesh and sparsely sampled input pixels, trained with expression-cycle consistency.
+- **FLAME** (Li et al., SIGGRAPH Asia 2017: [paper](https://download.is.tue.mpg.de/flame/flame_paper.pdf), [project](https://flame.is.tue.mpg.de/)): SMIRK's default 3D head model (5,023 vertices, 4 joints, linear shape and expression blendshapes with linear blend skinning).
+- **GNM Head** (Ploumpis et al., 2026: [code](https://github.com/google/GNM), [documentation](https://github.com/google/GNM/blob/main/gnm/shape/README.md)): Apache 2.0 statistical head model (17,821 vertices, 35,324 triangles, 253 identity and 383 expression components, 4 joints, including eyes, teeth, and tongue).
 
 ## Architecture
 
-Because `SmirkGenerator` remains frozen, GNM must produce a `224x224` front-face shaded mesh render matching FLAME's expected silhouette and shading distribution. SMIRK does not clip the rendered mesh using the photo mask; instead, the 3D mesh is truncated prior to rasterization, and its silhouette feeds into `masking.masking(...)`. `GNMRenderer` handles this natively via `model.vertex_group('hockey_mask')` (8,870 triangles, zero FLAME mask dependency).
+Because `SmirkGenerator` remains frozen, GNM must produce a `224x224` front-face shaded mesh render matching FLAME's expected silhouette and shading distribution. SMIRK does not clip the rendered mesh using the photo mask. Instead, the 3D mesh is truncated prior to rasterization, and its silhouette feeds into `masking.masking(...)`. `GNMRenderer` handles this natively via `model.vertex_group('hockey_mask')` (8,870 triangles, zero FLAME mask dependency).
 
 The adaptation proceeds in two phases:
 
-1. **Phase 1 — Renderer and Geometry Compatibility (Verified)**
-   Single-image overfitting (`scripts/fit_single.py --hockey-mask`) aligns GNM's 170 head-identity and 350 regional expression parameters to FLAME's rendered mesh via 3D point-to-plane/normal fitting followed by differentiable image-space render refinement. Compatibility is validated via pixel error maps (`scripts/make_diff_heatmap.py`) and side-by-side frozen `SmirkGenerator` reconstructions.
-2. **Phase 2 — Direct `GNMEncoder` Training (Planned)**
+1. **Phase 1: Renderer and Geometry Compatibility (Verified)**
+   Single-image overfitting (`scripts/fit_single.py --hockey-mask`) aligns GNM's 170 head-identity and 350 regional expression parameters to FLAME's rendered mesh via 3D point-to-plane and normal fitting, followed by differentiable image-space render refinement. Compatibility is validated via pixel error maps (`scripts/make_diff_heatmap.py`) and side-by-side frozen `SmirkGenerator` reconstructions.
+2. **Phase 2: Direct `GNMEncoder` Training (Planned)**
    Replaces SMIRK's FLAME encoder heads with `GNMEncoder` (`src/smirk_gnm/gnm_encoder.py`), initializes the three MobileNetV3 backbones from `SMIRK_em1.pt`, and retrains only the encoder on GPU through `GNM -> GNMRenderer -> Frozen SmirkGenerator`.
 
 ## Repository Layout
@@ -53,7 +53,7 @@ cp configs/mac_local.env.example .env      # or configs/cluster_nfs.env.example 
 python -m unittest discover -s tests -v
 ```
 
-`smirk_gnm.env.resolve_project_paths()` resolves paths in order: OS environment variables, then `.env`, then local defaults. On the GPU cluster, store datasets, environments, and run outputs under `/nfs/<server>/add_disk0/<user>/` (or `add_disk1`) within quota (~100 GB); `cd` directly into the target NFS directory first to trigger automount.
+`smirk_gnm.env.resolve_project_paths()` resolves paths in order: OS environment variables, then `.env`, then local defaults. On the GPU cluster, store datasets, environments, and run outputs under `/nfs/<server>/add_disk0/<user>/` (or `add_disk1`) within quota (~100 GB). Run `cd` directly into the target NFS directory first to trigger automount.
 
 ## Usage
 
@@ -90,11 +90,11 @@ These metrics are single-image overfit diagnostics verifying renderer and transl
 
 ## Releases
 
-- **`v0.1-phase1-hockey-mask`** (`9846b9c`): Initial repository release establishing standalone GNM `hockey_mask` fitting (`fit_single.py`), 6x error visualization (`make_diff_heatmap.py`), the `GNMEncoder` / `GNMRenderer` scaffold, and Phase 1 compatibility benchmarks (`0.962–0.969` silhouette IoU, `0.0092–0.0133` face MAE vs. FLAME).
+- **`v0.1-phase1-hockey-mask`** (`9846b9c`): Initial repository release establishing standalone GNM `hockey_mask` fitting (`fit_single.py`), 6x error visualization (`make_diff_heatmap.py`), the `GNMEncoder` and `GNMRenderer` scaffold, and Phase 1 compatibility benchmarks (`0.962` to `0.969` silhouette IoU, `0.0092` to `0.0133` face MAE vs. FLAME).
 
 ## Git Workflow
 
 - **Object format**: Uses `sha256` hashing (requires Git >= 2.42 on both macOS and cluster nodes).
-- **Branches & checks**: Keep `main` runnable. Develop on focused feature branches and run `python -m unittest discover -s tests -v` before merging.
+- **Branches and checks**: Keep `main` runnable. Develop on focused feature branches and run `python -m unittest discover -s tests -v` before merging.
 - **Artifact policy**: Do not commit `outputs/`, checkpoints, meshes, `.npz` dumps, archives, or `.env`.
-- **Release tracking**: Document every new tag's scope and changes under **Releases** above; do not move pushed tags.
+- **Release tracking**: Document every new tag's scope and changes under **Releases** above. Do not move pushed tags.
