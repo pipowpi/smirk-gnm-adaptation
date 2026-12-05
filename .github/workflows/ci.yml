@@ -28,8 +28,7 @@ jobs:
     timeout-minutes: 3
 
     steps:
-      # actions/checkout@v4 runs `git init` with SHA-1 by default, which fails on SHA-256 repos.
-      # Cloning directly with git negotiates SHA-256 object format natively.
+      # Clone directly so Git negotiates SHA-256 natively (and avoids third-party Node actions).
       - name: Checkout SHA-256 repository
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -37,15 +36,12 @@ jobs:
           git clone --depth=1 --branch "${GITHUB_REF_NAME}" \
             "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
 
-      - name: Set up Python 3.12 (no heavy pip installs)
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
       - name: Byte-compile all Python files
-        run: python -m py_compile src/smirk_gnm/*.py scripts/*.py tests/*.py
+        run: |
+          python3 --version
+          python3 -m py_compile src/smirk_gnm/*.py scripts/*.py tests/*.py
 
       - name: Run pure-stdlib unit and import-guard tests
         env:
           PYTHONPATH: ${{ github.workspace }}/src
-        run: python -m unittest discover -s tests -v
+        run: python3 -m unittest discover -s tests -v
