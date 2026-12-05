@@ -1,0 +1,45 @@
+name: CI (Lightweight Repo-Only)
+
+# Only trigger on direct pushes or manual dispatch (never on external fork PRs).
+on:
+  push:
+    paths:
+      - 'src/**'
+      - 'scripts/**'
+      - 'tests/**'
+      - 'configs/**'
+      - 'Makefile'
+      - '.github/workflows/ci.yml'
+  workflow_dispatch:
+
+# Cancel superseded runs immediately on rapid pushes.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    # Hard guard: never run on forks (neither upstream nor inside the fork itself).
+    if: github.repository == 'pipowpi/smirk-gnm-adaptation'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12 (no heavy pip installs)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Byte-compile all Python files
+        run: python -m py_compile src/smirk_gnm/*.py scripts/*.py tests/*.py
+
+      - name: Run pure-stdlib unit and import-guard tests
+        env:
+          PYTHONPATH: ${{ github.workspace }}/src
+        run: python -m unittest discover -s tests -v
