@@ -136,8 +136,17 @@ These metrics are single-image overfit diagnostics verifying renderer and transl
 
 ![Phase 1 FLAME vs GNM error heatmap](docs/results/phase1_hockey_mask/diff_heatmap.png)
 
+## Phase 2 Stage 1 Milestone (`docs/results/stage1_teacher_celeba_5k_v2/`)
+
+Trained `GNMEncoder` (170 head identity, 350 facial expression, 6 pose/camera) on 4,478 CelebA crops (`val=498`) for 15 epochs on RTX 2080 Ti with frozen `SmirkGenerator` and standalone `GNMRenderer` (`hockey_mask`). Stage 1 v1 converged from `val_total = 0.1288` to `0.0754` (`val_recon = 0.0577`). Stage 1 v2 added outer-lip curvature/gap loss, a 3x mouth-ROI shading boost, silhouette overshoot penalty, and stronger jaw contour weights, visibly improving lip frown curvature, eye openness, and cheek width in zero-FLAME inference (`scripts/demo_gnm.py`). Remaining expression dampening on extreme frowns reflects CelebA's neutral/smiling bias and motivates Stage 2 fine-tuning on FEED.
+
+**Standalone zero-FLAME `demo_gnm.py` output (Stage 1 v2 `best.pt`)** (Input, GNM `hockey_mask` render, frozen `SmirkGenerator` reconstruction):
+
+![Phase 2 Stage 1 v2 standalone GNM demo](docs/results/stage1_teacher_celeba_5k_v2/demo_test_image1.png)
+
 ## Releases
 
+- **`v0.3.0-stage1-encoder`**: Completed Phase 2 Stage 1 `GNMEncoder` training pipeline (`train_encoder.py`, `prepare_dataset.py`, `download_celeba.py`, `demo_gnm.py`), config-driven `Makefile` launcher, dataset registry (`configs/datasets.json`) with `manifest_sha256` provenance, centralized `runtime.py`, repo-scoped lightweight CI (`.github/workflows/ci.yml`), structured engineering ledger (`docs/engineering_log.json`), and verified Stage 1 v2 CelebA 5k zero-FLAME demo results.
 - **`v0.2.2`**: Added dual environment specifications (`configs/env_baseline_server.md` for unmodified baseline SMIRK GPU training and inference, and `configs/env_modern_local.md` with `patches/smirk_working_tree.patch` for modern/Mac local development).
 - **`v0.2.1`**: Aligned codebase with unmodified upstream baseline SMIRK for server GPU runs. Removed the Mac-only `patches/smirk_working_tree.patch`, switched defaults to baseline `trained_models/SMIRK_em1.pt`, `assets/FLAME2020/generic_model.pkl`, and `datasets.base_dataset.create_mask` (with local fallbacks), added `--device` GPU rendering support in `fit_single.py`, and made `torch.load` compatible across PyTorch 1.x and 2.x.
 - **`v0.2.0`**: Behavior-preserving clean-code refactor across `src/smirk_gnm/` and `scripts/`. Added shared neutral-camera and skin-mask helpers in `gnm_renderer.py`, extracted pure-stdlib PNG and heatmap logic into `heatmap.py`, decomposed `fit_single.py` and diagnostic scripts into smaller typed helpers with explicit validation, and added `tests/test_heatmap.py` (byte-identical heatmap output verified).
