@@ -12,12 +12,48 @@ This repository adapts [SMIRK](https://github.com/georgeretsi/smirk) to use Goog
 
 Because `SmirkGenerator` remains frozen, GNM must produce a `224x224` front-face shaded mesh render matching FLAME's expected silhouette and shading distribution. SMIRK does not clip the rendered mesh using the photo mask. Instead, the 3D mesh is truncated prior to rasterization, and its silhouette feeds into `masking.masking(...)`. `GNMRenderer` handles this natively via `model.vertex_group('hockey_mask')` (8,870 triangles, zero FLAME mask dependency).
 
+### Pipeline Architecture
+
+```mermaid
+flowchart LR
+    IMG["Input Image (224x224)"] --> ENC["GNMEncoder (MobileNetV3 + 170 id / 350 expr / 6 pose-cam)"]
+    ENC --> GNM["GNM Head Model (17,821 verts)"]
+    GNM --> REN["GNMRenderer (hockey_mask, 8,870 tris)"]
+    IMG --> MSK["Standalone Masking (MediaPipe + GNM silhouette)"]
+    REN --> MSK
+    REN --> GEN["Frozen SmirkGenerator (SMIRK_em1.pt)"]
+    MSK --> GEN
+    GEN --> REC["Reconstructed Face (224x224)"]
+
+    subgraph S1 ["Stage 1 Only: Frozen FLAME Teacher (Dropped in Stage 2 & Inference)"]
+        direction LR
+        T_ENC["Frozen SmirkEncoder"] --> T_FLAME["FLAME"] --> T_REN["SMIRK Renderer"]
+    end
+    IMG -.-> T_ENC
+    T_REN -. "Render L1 + Grad L1 + 2D Landmark MSE" .-> REN
+```
+
+### Data and Training Flow
+
+```mermaid
+flowchart TD
+    C_DL["CelebA (scripts/download_celeba.py)"] --> C_PREP["scripts/prepare_dataset.py (crops + landmarks)"]
+    C_PREP --> ST1["Stage 1: train_encoder.py --stage teacher (FLAME warm-start, 2 ep frozen backbones)"]
+    ST1 --> CKPT1["stage1_teacher/best.pt"]
+
+    F_RAW["FEED Dataset (subject folders)"] --> F_PREP["scripts/prepare_dataset.py --split-by-folder"]
+    CKPT1 --> ST2["Stage 2: train_encoder.py --stage selfsup (zero FLAME, photometric + grad L1)"]
+    F_PREP --> ST2
+    ST2 --> CKPT2["stage2_selfsup/best.pt"]
+    CKPT2 --> DEMO["scripts/demo_gnm.py (standalone zero-FLAME inference)"]
+```
+
 The adaptation proceeds in two phases:
 
 1. **Phase 1: Renderer and Geometry Compatibility (Verified)**
    Single-image overfitting (`scripts/fit_single.py --hockey-mask`) aligns GNM's 170 head-identity and 350 regional expression parameters to FLAME's rendered mesh via 3D point-to-plane and normal fitting, followed by differentiable image-space render refinement. Compatibility is validated via pixel error maps (`scripts/make_diff_heatmap.py`) and side-by-side frozen `SmirkGenerator` reconstructions.
 2. **Phase 2: Direct `GNMEncoder` Training (Active)**
-   Replaces SMIRK's FLAME encoder heads with `GNMEncoder` (`src/smirk_gnm/gnm_encoder.py`, predicting the 170 `head_*` identity and 350 facial expression subspace by default), initializes the three MobileNetV3 backbones from `SMIRK_em1.pt`, and retrains only the encoder on GPU in two stages: FLAME teacher render warm-start (`--stage teacher`), followed by pure self-supervised fine-tuning (`--stage selfsup`, zero FLAME).
+   Replaces SMIRK's FLAME encoder heads with `GNMEncoder` (`src/smirk_gnm/gnm_encoder.py`), initializes the three MobileNetV3 backbones from `SMIRK_em1.pt`, and retrains only the encoder on GPU in two stages: FLAME teacher render warm-start on CelebA (`--stage teacher`), followed by pure self-supervised fine-tuning on FEED (`--stage selfsup`, zero FLAME).
 
 ## Repository Layout
 
@@ -28,7 +64,7 @@ smirk-gnm/
 ├── tests/                # Unit tests (test_env, test_geometry, test_heatmap, test_losses)
 ├── configs/              # Path template and environment specs (baseline server + modern local)
 ├── patches/              # Upstream SMIRK patch for modern/Mac local runs only
-├── docs/                 # Training plan (TRAINING_PLAN.md) and curated milestone results
+├── docs/results/         # Curated milestone figures and summary.json files
 ├── pyproject.toml
 └── .gitignore
 ```
@@ -64,7 +100,7 @@ python scripts/make_diff_heatmap.py --run-dir outputs/phase1_hockey_mask --gain 
 ```
 Common options: `--images <paths>`, `--params <file.npz>`, `--render-refine-steps <N>` (default `100`), `--head-dims <N>` (default `170`).
 
-**Phase 2 dataset prep, two-stage `GNMEncoder` training, and standalone demo (GPU server, see `docs/TRAINING_PLAN.md`):**
+**Phase 2 dataset prep, two-stage `GNMEncoder` training, and standalone demo (GPU server):**
 ```bash
 # 1. Download CelebA subset (or use FEED) and preprocess into 224x224 crops + landmarks
 python scripts/download_celeba.py --output-dir outputs/celeba_raw --max-images 5000
