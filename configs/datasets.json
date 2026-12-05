@@ -1,0 +1,34 @@
+{
+  "schema_version": "1.0",
+  "policy": {
+    "raw_data_in_git": false,
+    "raw_dir_immutable": true,
+    "provenance": "Each processed dataset writes manifest.json with script Git commit; train_encoder.py logs manifest_sha256 in config.json and checkpoints."
+  },
+  "datasets": {
+    "celeba_5k": {
+      "stage": "stage1_teacher",
+      "purpose": "Broad identity, lighting, and head-pose diversity for FLAME-teacher warm-start.",
+      "source_type": "huggingface",
+      "dataset_id": "flwrlabs/celeba",
+      "split": "train",
+      "revision": null,
+      "max_images": 5000,
+      "split_strategy": "random",
+      "val_ratio": 0.1,
+      "seed": 42,
+      "download_cmd": "python scripts/download_celeba.py --output-dir \"$DATA_ROOT/raw/celeba_5k\" --max-images 5000",
+      "prepare_cmd": "python scripts/prepare_dataset.py --input-dir \"$DATA_ROOT/raw/celeba_5k\" --output-dir \"$DATA_ROOT/processed/celeba_5k_v1\" --max-images 5000 --val-ratio 0.1 --seed 42"
+    },
+    "feed": {
+      "stage": "stage2_selfsup",
+      "purpose": "Rich facial expression diversity for zero-FLAME self-supervised fine-tuning.",
+      "source_type": "external_archive",
+      "expected_raw_layout": "$DATA_ROOT/raw/feed/<subject_id>/*.png",
+      "split_strategy": "by_folder",
+      "val_ratio": 0.1,
+      "seed": 42,
+      "prepare_cmd": "python scripts/prepare_dataset.py --input-dir \"$DATA_ROOT/raw/feed\" --output-dir \"$DATA_ROOT/processed/feed_v1\" --split-by-folder --val-ratio 0.1 --seed 42"
+    }
+  }
+}

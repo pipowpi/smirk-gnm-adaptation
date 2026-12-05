@@ -3,8 +3,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT / 'src'))
+
+from smirk_gnm.env import git_metadata
 
 DEFAULT_DATASET_ID = 'flwrlabs/celeba'
 
@@ -15,6 +21,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--output-dir', type=Path, required=True, help='Destination directory for downloaded JPEG images')
     parser.add_argument('--dataset-id', type=str, default=DEFAULT_DATASET_ID, help='Hugging Face dataset identifier')
     parser.add_argument('--split', type=str, default='train')
+    parser.add_argument('--revision', type=str, default=None, help='Optional Hugging Face dataset commit hash to pin')
     parser.add_argument('--max-images', type=int, default=5000, help='Maximum number of images to save')
     parser.add_argument('--jpeg-quality', type=int, default=95)
     return parser.parse_args()
@@ -34,7 +41,11 @@ def main() -> None:
     output_dir = args.output_dir.resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    dataset = load_dataset(args.dataset_id, split=args.split, streaming=True)
+    load_kwargs = {'split': args.split, 'streaming': True}
+    if args.revision is not None:
+        load_kwargs['revision'] = args.revision
+    dataset = load_dataset(args.dataset_id, **load_kwargs)
+
     saved = 0
     for idx, sample in enumerate(dataset):
         if saved >= args.max_images:
@@ -46,8 +57,10 @@ def main() -> None:
             print(f'Saved {saved}/{args.max_images} images to {output_dir}', flush=True)
 
     manifest = {
+        'git': git_metadata(REPO_ROOT),
         'dataset_id': args.dataset_id,
         'split': args.split,
+        'revision': args.revision,
         'saved_images': saved,
         'downloaded_at_utc': datetime.now(timezone.utc).isoformat(),
     }

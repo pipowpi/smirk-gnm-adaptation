@@ -13,6 +13,7 @@ Stage 2 (``--stage selfsup``):
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -303,9 +304,12 @@ def main() -> None:
     )
     landmark_weights = default_landmark_weights(68, device)
 
+    manifest_bytes = (args.data_dir.resolve() / 'manifest.json').read_bytes()
+    manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
     config = {
         'stage': args.stage,
         'git': git_metadata(REPO_ROOT),
+        'manifest_sha256': manifest_sha256,
         'restrict_facial_dims': not args.full_dims,
         'epochs': args.epochs,
         'batch_size': args.batch_size,
@@ -404,6 +408,7 @@ def main() -> None:
         ckpt_payload = {
             'epoch': epoch,
             'stage': args.stage,
+            'manifest_sha256': manifest_sha256,
             'restrict_facial_dims': not args.full_dims,
             'initial_camera': initial_camera.detach().cpu(),
             'encoder_state_dict': encoder.state_dict(),

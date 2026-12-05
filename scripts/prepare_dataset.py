@@ -16,7 +16,7 @@ from skimage.transform import estimate_transform, warp
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / 'src'))
 
-from smirk_gnm.env import resolve_project_paths
+from smirk_gnm.env import git_metadata, resolve_project_paths
 from smirk_gnm.gnm_renderer import SMIRK_IMAGE_SIZE
 
 IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp'}
@@ -148,6 +148,9 @@ def main() -> None:
 
     val_total = sum(1 for record in samples if record['split'] == 'val')
     manifest = {
+        'git': git_metadata(REPO_ROOT),
+        'seed': args.seed,
+        'val_ratio': args.val_ratio,
         'split_by_folder': args.split_by_folder,
         'total_valid': len(samples),
         'total_skipped': skipped,
