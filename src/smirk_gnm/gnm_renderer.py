@@ -22,6 +22,18 @@ DEFAULT_CAMERA_EXTENT = 1.6
 INTERNAL_MOUTH_GROUPS = ('mouth_sock', 'tongue', 'gums', 'teeth')
 
 
+def get_vertex_group_tensor(model: object, name: str) -> Tensor:
+    """Read a GNM vertex group safely whether ``model`` is on CPU or CUDA.
+
+    Upstream ``model.vertex_group(name)`` calls ``np.array(...)`` on the stored
+    tensor, which fails once ``model`` has been moved to CUDA.
+    """
+    if hasattr(model, 'vertex_groups') and hasattr(model, '_vertex_group_names_lookup'):
+        group_idx = model._vertex_group_names_lookup[name]
+        return torch.as_tensor(model.vertex_groups[group_idx]).detach()
+    return torch.as_tensor(model.vertex_group(name)).detach()
+
+
 def build_skin_exterior_mask(
     model: object,
     exclude_eyes: bool = True,
@@ -33,7 +45,7 @@ def build_skin_exterior_mask(
     and optionally eyes and ears.
     """
     def _group_cpu(name: str) -> np.ndarray:
-        return torch.as_tensor(model.vertex_group(name)).detach().cpu().numpy()
+        return get_vertex_group_tensor(model, name).cpu().numpy()
 
     mask = _group_cpu('skin_exterior') > 0.5
     excluded = list(INTERNAL_MOUTH_GROUPS)
@@ -82,7 +94,7 @@ class GNMRenderer(Renderer):
         torch.nn.Module.__init__(self)
         self.image_size = SMIRK_IMAGE_SIZE
 
-        keep = torch.as_tensor(model.vertex_group('hockey_mask')) > 0.5
+        keep = get_vertex_group_tensor(model, 'hockey_mask') > 0.5
         vertex_ids = torch.nonzero(keep, as_tuple=False).flatten()
         all_faces = torch.as_tensor(model.triangles, dtype=torch.long, device=vertex_ids.device)
         face_mask = keep[all_faces].all(dim=1)

@@ -37,7 +37,12 @@ from smirk_gnm.geometry import (
     similarity,
     so3_exp,
 )
-from smirk_gnm.gnm_renderer import SMIRK_ALBEDO_GRAY, SMIRK_IMAGE_SIZE, build_skin_exterior_mask
+from smirk_gnm.gnm_renderer import (
+    SMIRK_ALBEDO_GRAY,
+    SMIRK_IMAGE_SIZE,
+    build_skin_exterior_mask,
+    get_vertex_group_tensor,
+)
 
 # Landmark index groups in the standard 68-point facial topology.
 ANCHOR_LANDMARKS = [27, 30, 36, 39, 42, 45, 48, 54]
@@ -871,7 +876,7 @@ def select_gnm_render_faces(
 ) -> Tuple[np.ndarray, str]:
     """Select GNM front-face triangles for SMIRK-compatible rendering."""
     if hockey_mask:
-        keep = np.asarray(gnm.vertex_group('hockey_mask')) > 0.5
+        keep = get_vertex_group_tensor(gnm, 'hockey_mask').cpu().numpy() > 0.5
         mask_mode = 'standalone_gnm_hockey_mask'
     elif raw_triangle_mask:
         assert neutral_flame is not None and neutral_gnm is not None and flame_final_mask is not None
