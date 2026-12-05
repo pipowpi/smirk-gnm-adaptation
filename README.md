@@ -24,11 +24,11 @@ The adaptation proceeds in two phases:
 ```text
 smirk-gnm/
 ├── src/smirk_gnm/        # Core modules (env, geometry, gnm_encoder, gnm_renderer, losses, dataset, heatmap)
-├── scripts/              # CLI entrypoints (fit_single, prepare_dataset, train_encoder, demo_gnm, infer_encoder, checks)
+├── scripts/              # CLI entrypoints (fit_single, download_celeba, prepare_dataset, train_encoder, demo_gnm, checks)
 ├── tests/                # Unit tests (test_env, test_geometry, test_heatmap, test_losses)
 ├── configs/              # Path template and environment specs (baseline server + modern local)
 ├── patches/              # Upstream SMIRK patch for modern/Mac local runs only
-├── docs/results/         # Curated milestone figures and summary.json files
+├── docs/                 # Training plan (TRAINING_PLAN.md) and curated milestone results
 ├── pyproject.toml
 └── .gitignore
 ```
@@ -64,10 +64,11 @@ python scripts/make_diff_heatmap.py --run-dir outputs/phase1_hockey_mask --gain 
 ```
 Common options: `--images <paths>`, `--params <file.npz>`, `--render-refine-steps <N>` (default `100`), `--head-dims <N>` (default `170`).
 
-**Phase 2 dataset prep, two-stage `GNMEncoder` training, and standalone inference (GPU server):**
+**Phase 2 dataset prep, two-stage `GNMEncoder` training, and standalone demo (GPU server, see `docs/TRAINING_PLAN.md`):**
 ```bash
-# 1. Preprocess a raw face image folder (e.g. CelebA) into 224x224 crops + landmarks
-python scripts/prepare_dataset.py --input-dir /path/to/faces --output-dir outputs/dataset --max-images 5000
+# 1. Download CelebA subset (or use FEED) and preprocess into 224x224 crops + landmarks
+python scripts/download_celeba.py --output-dir outputs/celeba_raw --max-images 5000
+python scripts/prepare_dataset.py --input-dir outputs/celeba_raw --output-dir outputs/dataset --max-images 5000
 
 # 2. Stage 1: FLAME teacher render warm-start (freezes backbones for first 2 epochs)
 python scripts/train_encoder.py --stage teacher --data-dir outputs/dataset --output-dir outputs/stage1_teacher --epochs 15

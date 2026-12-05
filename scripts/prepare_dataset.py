@@ -31,6 +31,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--smirk-repo', type=Path, default=defaults['smirk_repo'])
     parser.add_argument('--max-images', type=int, default=0, help='Optional cap on processed images (0 = all)')
     parser.add_argument('--val-ratio', type=float, default=0.1, help='Fraction of valid samples assigned to val split')
+    parser.add_argument(
+        '--split-by-folder',
+        action='store_true',
+        help='Group train/val splits by parent folder (subject/video ID) to prevent subject leakage',
+    )
     parser.add_argument('--seed', type=int, default=42)
     return parser.parse_args()
 
@@ -116,8 +121,10 @@ def main() -> None:
         lm_rel = f'landmarks/{sample_name}.npy'
         cv2.imwrite(str(output_dir / crop_rel), warped_bgr)
         np.save(output_dir / lm_rel, warped_lm)
+        group_id = str(image_path.parent.relative_to(input_dir))
         samples.append({
             'name': sample_name,
+            'group': group_id,
             'crop': crop_rel,
             'landmarks': lm_rel,
         })
@@ -127,15 +134,25 @@ def main() -> None:
     if not samples:
         raise SystemExit('No valid faces were detected in the input directory.')
 
-    val_count = max(1, int(round(len(samples) * args.val_ratio))) if len(samples) > 1 else 0
-    for idx, record in enumerate(samples):
-        record['split'] = 'val' if idx < val_count else 'train'
+    if args.split_by_folder:
+        groups = sorted({record['group'] for record in samples})
+        rng.shuffle(groups)
+        val_group_count = max(1, int(round(len(groups) * args.val_ratio))) if len(groups) > 1 else 0
+        val_groups = set(groups[:val_group_count])
+        for record in samples:
+            record['split'] = 'val' if record['group'] in val_groups else 'train'
+    else:
+        val_count = max(1, int(round(len(samples) * args.val_ratio))) if len(samples) > 1 else 0
+        for idx, record in enumerate(samples):
+            record['split'] = 'val' if idx < val_count else 'train'
 
+    val_total = sum(1 for record in samples if record['split'] == 'val')
     manifest = {
+        'split_by_folder': args.split_by_folder,
         'total_valid': len(samples),
         'total_skipped': skipped,
-        'train_count': len(samples) - val_count,
-        'val_count': val_count,
+        'train_count': len(samples) - val_total,
+        'val_count': val_total,
         'samples': samples,
     }
     (output_dir / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
