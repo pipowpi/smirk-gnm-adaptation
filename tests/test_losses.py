@@ -10,11 +10,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 try:
     import torch
     from smirk_gnm.losses import (
+        build_mouth_roi_mask_batch,
         default_landmark_weights,
         gnm_parameter_prior,
         landmark_reprojection_mse,
+        lip_and_eye_detail_loss,
         masked_gradient_l1_loss,
         masked_l1_loss,
+        silhouette_overshoot_loss,
     )
     _HAS_TORCH = True
 except ImportError:
@@ -46,8 +49,8 @@ class TestLossHelpers(unittest.TestCase):
     def test_landmark_reprojection_mse_and_weights(self) -> None:
         weights = default_landmark_weights(68, torch.device('cpu'))
         self.assertEqual(tuple(weights.shape), (68,))
-        self.assertAlmostEqual(float(weights[0].item()), 0.25, places=6)
-        self.assertAlmostEqual(float(weights[50].item()), 2.0, places=6)
+        self.assertAlmostEqual(float(weights[0].item()), 0.75, places=6)
+        self.assertAlmostEqual(float(weights[50].item()), 2.5, places=6)
 
         pred = torch.zeros((2, 68, 2), requires_grad=True)
         target = torch.ones((2, 68, 2))
@@ -55,6 +58,29 @@ class TestLossHelpers(unittest.TestCase):
         self.assertGreater(float(loss.item()), 0.0)
         loss.backward()
         self.assertTrue(torch.isfinite(pred.grad).all())
+
+    def test_lip_and_eye_detail_loss_and_mouth_roi(self) -> None:
+        target = torch.zeros((2, 68, 2))
+        target[:, 48:68, 1] = 0.2
+        pred = (target + 0.05 * torch.randn_like(target)).detach().requires_grad_(True)
+        loss = lip_and_eye_detail_loss(pred, target)
+        self.assertGreater(float(loss.item()), 0.0)
+        loss.backward()
+        self.assertTrue(torch.isfinite(pred.grad).all())
+
+        roi = build_mouth_roi_mask_batch(target, image_size=224)
+        self.assertEqual(tuple(roi.shape), (2, 1, 224, 224))
+        self.assertGreater(float(roi.sum().item()), 0.0)
+
+    def test_silhouette_overshoot_loss_only_penalizes_outside_target(self) -> None:
+        pred = torch.ones((1, 3, 4, 4), requires_grad=True)
+        target_mask = torch.zeros((1, 1, 4, 4))
+        target_mask[:, :, :2, :2] = 1.0
+        loss = silhouette_overshoot_loss(pred, target_mask)
+        self.assertAlmostEqual(float(loss.item()), 0.75, places=6)
+        loss.backward()
+        self.assertEqual(float(pred.grad[:, :, :2, :2].abs().sum().item()), 0.0)
+        self.assertGreater(float(pred.grad[:, :, 2:, 2:].abs().sum().item()), 0.0)
 
     def test_gnm_parameter_prior_penalizes_only_head_joint(self) -> None:
         ident = torch.ones((1, 10), requires_grad=True)

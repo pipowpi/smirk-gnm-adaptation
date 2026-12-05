@@ -1,4 +1,4 @@
-.PHONY: install test prep-celeba stage1 stage2 demo
+.PHONY: install test prep-celeba stage1 stage1-v2 stage2 demo
 
 PYTHON ?= python
 GPU ?= 0
@@ -27,6 +27,13 @@ stage1:
 	CUDA_VISIBLE_DEVICES=$(GPU) $(PYTHON) -u scripts/train_encoder.py \
 		--config configs/experiments/stage1_teacher_celeba_5k.json \
 		2>&1 | tee "$$OUTPUT_ROOT/stage1_teacher_celeba_5k/train.log"
+
+stage1-v2:
+	@$(RUN_ENV) && \
+	mkdir -p "$$OUTPUT_ROOT/stage1_teacher_celeba_5k_v2" && \
+	CUDA_VISIBLE_DEVICES=$(GPU) $(PYTHON) -u scripts/train_encoder.py \
+		--config configs/experiments/stage1_teacher_celeba_5k_v2.json \
+		2>&1 | tee "$$OUTPUT_ROOT/stage1_teacher_celeba_5k_v2/train.log"
 
 stage2:
 	@$(RUN_ENV) && \

@@ -6,9 +6,16 @@ from typing import Optional
 import torch
 from torch import Tensor
 
+from smirk_gnm.constants import SMIRK_IMAGE_SIZE
+
+EYE_LIP_UPPER_IDS = [37, 38, 43, 44, 61, 62, 63]
+EYE_LIP_LOWER_IDS = [41, 40, 47, 46, 67, 66, 65]
+OUTER_LIP_IDS = list(range(48, 60))
+OUTER_LIP_NEXT_IDS = OUTER_LIP_IDS[1:] + OUTER_LIP_IDS[:1]
+
 
 def masked_l1_loss(pred: Tensor, target: Tensor, mask: Optional[Tensor] = None) -> Tensor:
-    """Compute mean L1 error over ``(B, C, H, W)`` tensors, optionally restricted to ``mask``."""
+    """Compute weighted mean L1 error over ``(B, C, H, W)`` tensors, optionally weighted by ``mask``."""
     delta = (pred - target).abs()
     if mask is None:
         return delta.mean()
@@ -47,13 +54,62 @@ def landmark_reprojection_mse(
     return (sq_err * weights).mean()
 
 
+def lip_and_eye_detail_loss(pred_ndc: Tensor, target_ndc: Tensor) -> Tensor:
+    """Supervise inner-lip/eye vertical openings and outer-lip edge curvature in NDC space.
+
+    Captures frown/smile lip curvature and mouth opening directly rather than relying
+    solely on independent per-point landmark MSE.
+    """
+    pred_gaps = pred_ndc[:, EYE_LIP_UPPER_IDS] - pred_ndc[:, EYE_LIP_LOWER_IDS]
+    target_gaps = target_ndc[:, EYE_LIP_UPPER_IDS] - target_ndc[:, EYE_LIP_LOWER_IDS]
+    gap_loss = (pred_gaps - target_gaps).square().sum(dim=-1).mean()
+
+    pred_edges = pred_ndc[:, OUTER_LIP_NEXT_IDS] - pred_ndc[:, OUTER_LIP_IDS]
+    target_edges = target_ndc[:, OUTER_LIP_NEXT_IDS] - target_ndc[:, OUTER_LIP_IDS]
+    edge_loss = (pred_edges - target_edges).square().sum(dim=-1).mean()
+    return gap_loss + edge_loss
+
+
+def build_mouth_roi_mask_batch(
+    target_ndc: Tensor,
+    image_size: int = SMIRK_IMAGE_SIZE,
+    pad_x: int = 16,
+    pad_top: int = 12,
+    pad_bottom: int = 20,
+) -> Tensor:
+    """Build a ``(B, 1, H, W)`` binary mask around projected mouth landmarks (indices 48..67)."""
+    batch_size = target_ndc.shape[0]
+    roi = target_ndc.new_zeros((batch_size, 1, image_size, image_size))
+    with torch.no_grad():
+        mouth_px = (target_ndc[:, 48:68] + 1.0) * (image_size / 2.0)
+        for idx in range(batch_size):
+            pts = mouth_px[idx]
+            x0 = max(0, int(pts[:, 0].min().item()) - pad_x)
+            x1 = min(image_size, int(pts[:, 0].max().item()) + pad_x)
+            y0 = max(0, int(pts[:, 1].min().item()) - pad_top)
+            y1 = min(image_size, int(pts[:, 1].max().item()) + pad_bottom)
+            if x1 > x0 and y1 > y0:
+                roi[idx, 0, y0:y1, x0:x1] = 1.0
+    return roi
+
+
+def silhouette_overshoot_loss(pred_render: Tensor, target_mask: Tensor) -> Tensor:
+    """Penalize rendered GNM pixels extending outside the target face silhouette.
+
+    Differentiable through ``pred_render`` so excess cheek, jaw, and forehead width
+    receives inward-shrinking gradients.
+    """
+    outside = (1.0 - target_mask).clamp(0.0, 1.0)
+    return (pred_render.abs() * outside).mean()
+
+
 def default_landmark_weights(num_landmarks: int, device: torch.device) -> Tensor:
-    """Upweight eyes and mouth landmarks while downweighting jaw contour in 68-point topology."""
+    """Weight mouth, eyes, and face contour in 68-point topology for width and lip fidelity."""
     weights = torch.ones(num_landmarks, device=device)
     if num_landmarks == 68:
-        weights[:17] = 0.25
+        weights[:17] = 0.75
         weights[36:48] = 1.5
-        weights[48:68] = 2.0
+        weights[48:68] = 2.5
     return weights
 
 
@@ -62,8 +118,8 @@ def gnm_parameter_prior(
     expression: Tensor,
     rotations: Tensor,
     head_joint: int,
-    identity_weight: float = 1e-4,
-    expression_weight: float = 1e-4,
+    identity_weight: float = 3e-5,
+    expression_weight: float = 3e-5,
     rotation_weight: float = 1e-3,
 ) -> Tensor:
     """L2 regularization keeping predicted GNM coefficients and head pose well-conditioned."""

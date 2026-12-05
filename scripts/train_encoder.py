@@ -40,11 +40,14 @@ from smirk_gnm.runtime import (
     preload_gnm_landmarks_on_device,
 )
 from smirk_gnm.losses import (
+    build_mouth_roi_mask_batch,
     default_landmark_weights,
     gnm_parameter_prior,
     landmark_reprojection_mse,
+    lip_and_eye_detail_loss,
     masked_gradient_l1_loss,
     masked_l1_loss,
+    silhouette_overshoot_loss,
 )
 
 
@@ -183,14 +186,20 @@ def compute_batch_losses(
             teacher_mask = (teacher_render.abs().sum(dim=1, keepdim=True) > 0).float()
             union_mask = ((gnm_mask > 0) | (teacher_mask > 0)).float()
 
-        render_l1 = masked_l1_loss(gnm_render, teacher_render, union_mask)
-        render_grad = masked_gradient_l1_loss(gnm_render, teacher_render, union_mask)
+        mouth_roi = build_mouth_roi_mask_batch(teacher_lm_ndc) * union_mask
+        weighted_mask = union_mask * (1.0 + 2.0 * mouth_roi)
+        render_l1 = masked_l1_loss(gnm_render, teacher_render, weighted_mask)
+        render_grad = masked_gradient_l1_loss(gnm_render, teacher_render, weighted_mask)
         lm_mse = landmark_reprojection_mse(gnm_lm_ndc, teacher_lm_ndc, landmark_weights)
+        lip_detail = lip_and_eye_detail_loss(gnm_lm_ndc, teacher_lm_ndc)
+        overshoot = silhouette_overshoot_loss(gnm_render, teacher_mask)
 
         total = (
             1.0 * render_l1
             + 0.5 * render_grad
             + 2.0 * lm_mse
+            + 4.0 * lip_detail
+            + 1.5 * overshoot
             + 0.5 * recon_l1
             + 0.1 * recon_grad
             + prior_loss
@@ -200,6 +209,8 @@ def compute_batch_losses(
             'render_l1': float(render_l1.item()),
             'render_grad': float(render_grad.item()),
             'lm_mse': float(lm_mse.item()),
+            'lip_detail': float(lip_detail.item()),
+            'overshoot': float(overshoot.item()),
             'recon_l1': float(recon_l1.item()),
             'prior': float(prior_loss.item()),
         }
