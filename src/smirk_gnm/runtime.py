@@ -109,6 +109,26 @@ def load_torch_checkpoint(path: Path) -> Dict[str, Any]:
         return torch.load(path, map_location='cpu')
 
 
+def ensure_numpy2_flame_compat() -> None:
+    """Restore NumPy 1.x aliases read by unmodified upstream ``src/FLAME/FLAME.py`` under NumPy 2.x.
+
+    Allows importing unmodified upstream SMIRK FLAME in Python 3.12 / NumPy 2 environments
+    without editing any files in the SMIRK repository.
+    """
+    compat_aliases = (
+        ('bool_', np.bool_),
+        ('int_', np.int_),
+        ('float_', np.float64),
+        ('complex_', np.complex128),
+        ('object_', object),
+        ('unicode_', np.str_),
+        ('str_', np.str_),
+    )
+    for attr_name, target in compat_aliases:
+        if not hasattr(np, attr_name):
+            setattr(np, attr_name, target)
+
+
 def load_frozen_smirk_generator(checkpoint: Dict[str, Any], device: Any) -> Any:
     """Instantiate SMIRK's neural translator, load pretrained weights strictly, and freeze it."""
     from src.smirk_generator import SmirkGenerator

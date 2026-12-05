@@ -31,17 +31,23 @@ class TestEnvHelpers(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             env_file = Path(tmp) / '.env'
             env_file.write_text('SMIRK_REPO="/from/file/smirk"\nGNM_REPO="/from/file/gnm"\n')
-            prev = os.environ.get('SMIRK_REPO')
+            prev_smirk = os.environ.get('SMIRK_REPO')
+            prev_gnm = os.environ.get('GNM_REPO')
             try:
                 os.environ['SMIRK_REPO'] = '/from/os/smirk'
+                os.environ.pop('GNM_REPO', None)
                 paths = resolve_project_paths(env_file)
                 self.assertEqual(paths['smirk_repo'], Path('/from/os/smirk'))
                 self.assertEqual(paths['gnm_repo'], Path('/from/file/gnm'))
             finally:
-                if prev is None:
+                if prev_smirk is None:
                     os.environ.pop('SMIRK_REPO', None)
                 else:
-                    os.environ['SMIRK_REPO'] = prev
+                    os.environ['SMIRK_REPO'] = prev_smirk
+                if prev_gnm is None:
+                    os.environ.pop('GNM_REPO', None)
+                else:
+                    os.environ['GNM_REPO'] = prev_gnm
 
     def test_git_metadata_returns_commit_and_branch(self) -> None:
         meta = git_metadata()

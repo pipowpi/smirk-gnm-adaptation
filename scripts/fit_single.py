@@ -31,7 +31,7 @@ sys.path.insert(0, str(REPO_ROOT / 'src'))
 
 from smirk_gnm.env import git_metadata, resolve_project_paths
 from smirk_gnm.constants import SMIRK_ALBEDO_GRAY, SMIRK_IMAGE_SIZE
-from smirk_gnm.runtime import create_face_hull_mask
+from smirk_gnm.runtime import create_face_hull_mask, ensure_numpy2_flame_compat
 from smirk_gnm.geometry import (
     build_skin_exterior_mask,
     compute_vertex_normals,
@@ -1371,6 +1371,7 @@ def main() -> None:
     sys.path.insert(0, str(args.gnm_repo))
     os.chdir(args.smirk)
 
+    ensure_numpy2_flame_compat()
     from gnm.shape import gnm_pytorch
     from src.FLAME.FLAME import FLAME
 

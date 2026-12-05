@@ -34,6 +34,7 @@ from smirk_gnm.env import git_metadata, resolve_project_paths
 from smirk_gnm.runtime import (
     bootstrap_external_repos,
     create_face_hull_mask,
+    ensure_numpy2_flame_compat,
     load_frozen_smirk_generator,
     load_torch_checkpoint,
 )
@@ -269,6 +270,7 @@ def main() -> None:
     flame = None
     flame_renderer = None
     if args.stage == 'teacher':
+        ensure_numpy2_flame_compat()
         import src.smirk_encoder as smirk_enc
         import timm
         from src.FLAME.FLAME import FLAME
