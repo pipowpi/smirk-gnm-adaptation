@@ -28,8 +28,14 @@ jobs:
     timeout-minutes: 3
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      # actions/checkout@v4 runs `git init` with SHA-1 by default, which fails on SHA-256 repos.
+      # Cloning directly with git negotiates SHA-256 object format natively.
+      - name: Checkout SHA-256 repository
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git clone --depth=1 --branch "${GITHUB_REF_NAME}" \
+            "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
 
       - name: Set up Python 3.12 (no heavy pip installs)
         uses: actions/setup-python@v5
