@@ -1,0 +1,179 @@
+{
+  "schema_version": "1.0",
+  "description": "Structured engineering ledger tracking milestones, design reasons, bugs, root causes, fixes, and commits for smirk-gnm.",
+  "steps": [
+    {
+      "id": "STEP-001",
+      "date": "2026-12-04",
+      "type": "feature",
+      "commit": "9846b9c",
+      "ref": "v0.1-phase1-hockey-mask",
+      "summary": "Initialized SHA-256 smirk-gnm repository with standalone hockey_mask Phase 1 fitting and 6x diff heatmap.",
+      "reason": "Replace ad-hoc workspace scripts with a clean, portable Git repo proving standalone GNM hockey_mask compatibility (96.2%-96.9% IoU, ~1% face MAE vs FLAME) with frozen SmirkGenerator."
+    },
+    {
+      "id": "STEP-002",
+      "date": "2026-12-04",
+      "type": "refactor",
+      "commit": "a21ceeb",
+      "ref": "v0.2.0",
+      "summary": "Behavior-preserving clean-code refactor across src/smirk_gnm and scripts with heatmap.py and test_heatmap.py.",
+      "reason": "Eliminate duplicated camera/mask code, cryptic names, and monolithic functions while verifying byte-identical heatmap output."
+    },
+    {
+      "id": "STEP-003",
+      "date": "2026-12-04",
+      "type": "config",
+      "commit": "1fed6af",
+      "ref": "v0.2.1",
+      "summary": "Aligned codebase defaults with unmodified upstream SMIRK on GPU servers and PyTorch 1.x/2.x torch.load.",
+      "reason": "Ensure server runs require zero edits to upstream SMIRK while keeping Mac local fallbacks."
+    },
+    {
+      "id": "STEP-004",
+      "date": "2026-12-04",
+      "type": "config",
+      "commit": "1de966a",
+      "ref": "v0.2.2",
+      "summary": "Documented dual environment profiles (server GPU vs modern/Mac local) and restored Mac-only SMIRK patch.",
+      "reason": "Keep server GPU training on unmodified SMIRK while preserving a documented modern/Mac local dev stack."
+    },
+    {
+      "id": "STEP-005",
+      "date": "2026-12-04",
+      "type": "refactor",
+      "commit": "1548348",
+      "ref": "main",
+      "summary": "Achieved 100% top-level docstring coverage and added why-comments across src/smirk_gnm and scripts.",
+      "reason": "Ensure code comprehension and clean-code standards match engineering guidelines."
+    },
+    {
+      "id": "STEP-006",
+      "date": "2026-12-04",
+      "type": "feature",
+      "commit": "9707f26",
+      "ref": "feat/gnm-encoder-training",
+      "summary": "Built Phase 2 two-stage GNMEncoder training pipeline (teacher warm-start + zero-FLAME selfsup), dataset prep, and standalone inference.",
+      "reason": "TA approved moving to Phase 2 encoder training using restricted 170 head identity + 350 facial expression dims."
+    },
+    {
+      "id": "STEP-007",
+      "date": "2026-12-04",
+      "type": "feature",
+      "commit": "77a15c7",
+      "ref": "feat/gnm-encoder-training",
+      "summary": "Added scripts/demo_gnm.py mirroring upstream SMIRK demo.py CLI with zero FLAME dependency.",
+      "reason": "Support side-by-side evaluation with the exact same demo interface (--crop, --use_smirk_generator, --render_orig) as baseline SMIRK."
+    },
+    {
+      "id": "STEP-008",
+      "date": "2026-12-04",
+      "type": "feature",
+      "commit": "23c9857",
+      "ref": "feat/gnm-encoder-training",
+      "summary": "Added Mermaid architecture/flow diagrams in README, CelebA streaming downloader, --split-by-folder for FEED, configs/datasets.json, and manifest_sha256 provenance.",
+      "reason": "Track reproducible dataset acquisition and data-to-checkpoint provenance in Git without committing raw data."
+    },
+    {
+      "id": "STEP-009",
+      "date": "2026-12-04",
+      "type": "infra",
+      "commit": "d933dd9",
+      "ref": "feat/gnm-encoder-training",
+      "summary": "Added --config JSON experiment support in train_encoder.py, configs/experiments/*.json, and Makefile launcher targets.",
+      "reason": "Replace manual multi-flag CLI invocations with versioned, repeatable single-command server runs (make stage1 GPU=0)."
+    },
+    {
+      "id": "STEP-010",
+      "date": "2026-12-05",
+      "type": "refactor",
+      "commit": "5a28d4e",
+      "ref": "feat/gnm-encoder-training",
+      "summary": "Centralized runtime helpers in runtime.py, switched internal package imports to explicit absolute imports, and exported deterministic PYTHONPATH in Makefile.",
+      "reason": "Eliminate duplicated loader boilerplate and path-resolution discrepancies across scripts."
+    },
+    {
+      "id": "STEP-011",
+      "date": "2026-12-05",
+      "type": "ci",
+      "commit": "efa6641",
+      "ref": "feat/gnm-encoder-training",
+      "summary": "Added fork-proof, repo-scoped GitHub Actions CI (.github/workflows/ci.yml) and import/runtime regression tests (tests/test_runtime_and_imports.py).",
+      "reason": "Catch syntax, config, and import regressions automatically in <10s with zero third-party actions and zero runs on forks."
+    }
+  ],
+  "bugs": [
+    {
+      "id": "BUG-001",
+      "date": "2026-12-04",
+      "symptom": "Potential unhashable-module error when calling parameter-mutation loops on dataclass-based GNM module.",
+      "root_cause": "GNM is a dataclass-based module whose weights are not optimized; iterating gnm.parameters() to set requires_grad_(False) is unnecessary and fragile.",
+      "fix": "Removed the gnm.parameters() loop in scripts/train_encoder.py to match verified CUDA smoke tests.",
+      "commit": "fc5757c",
+      "regression_test": "scripts/check_encoder_pipeline.py --device cuda"
+    },
+    {
+      "id": "BUG-002",
+      "date": "2026-12-04",
+      "symptom": "TypeError: can't convert cuda:0 device type tensor to numpy inside gnm_xnp.py vertex_group().",
+      "root_cause": "Upstream GNM's model.vertex_group(name) calls np.array(...) on stored tensors, crashing once model is moved to CUDA.",
+      "fix": "Added get_vertex_group_tensor() reading model.vertex_groups directly without host numpy conversion, used by GNMRenderer, build_skin_exterior_mask, and fit_single.py.",
+      "commit": "6cd8875",
+      "regression_test": "tests/test_runtime_and_imports.py::TestRuntimeHelpers::test_get_vertex_group_tensor_avoids_cuda_numpy_crash"
+    },
+    {
+      "id": "BUG-003",
+      "date": "2026-12-04",
+      "symptom": "ModuleNotFoundError: No module named 'src' when running scripts/prepare_dataset.py.",
+      "root_cause": "Scripts imported SMIRK_IMAGE_SIZE from smirk_gnm.gnm_renderer at module top level, triggering upstream SMIRK's src.renderer.renderer import before SMIRK_REPO was on sys.path.",
+      "fix": "Extracted dependency-free smirk_gnm/constants.py and moved vertex-group helpers into geometry.py.",
+      "commit": "467e8aa",
+      "regression_test": "tests/test_runtime_and_imports.py::TestStaticAndStdlibGuards::test_scripts_have_no_forbidden_top_level_smirk_imports"
+    },
+    {
+      "id": "BUG-004",
+      "date": "2026-12-04",
+      "symptom": "ModuleNotFoundError: No module named 'albumentations' when launching make stage1.",
+      "root_cause": "Importing upstream SMIRK's datasets.base_dataset.create_mask pulled in unused albumentations at module load time.",
+      "fix": "Implemented create_face_hull_mask() (5-line OpenCV convexHull + fillConvexPoly matching upstream create_mask) in smirk_gnm/runtime.py and removed all datasets.base_dataset imports.",
+      "commit": "f611f61",
+      "regression_test": "tests/test_runtime_and_imports.py::TestRuntimeHelpers::test_create_face_hull_mask_zeroes_interior_only"
+    },
+    {
+      "id": "BUG-005",
+      "date": "2026-12-05",
+      "symptom": "GitHub Actions checkout failed with fatal: couldn't find remote ref <64-char sha256 hash>.",
+      "root_cause": "actions/checkout@v4 runs git init with SHA-1 by default and cannot fetch commits from a SHA-256 Git repository.",
+      "fix": "Replaced actions/checkout@v4 with direct git clone --depth=1 --branch, which negotiates SHA-256 natively.",
+      "commit": "f1c91da",
+      "regression_test": ".github/workflows/ci.yml"
+    },
+    {
+      "id": "BUG-006",
+      "date": "2026-12-05",
+      "symptom": "GitHub Actions deprecation warning: Node.js 20 is deprecated (actions/setup-python@v5).",
+      "root_cause": "Unnecessary third-party Node action used when ubuntu-latest already ships with Python 3.12.",
+      "fix": "Removed actions/setup-python@v5 and used the runner's built-in python3 directly.",
+      "commit": "efa6641",
+      "regression_test": ".github/workflows/ci.yml"
+    },
+    {
+      "id": "BUG-007",
+      "date": "2026-12-05",
+      "symptom": "test_resolve_project_paths_respects_env_override failed under make test due to exported GNM_REPO.",
+      "root_cause": "Makefile RUN_ENV exported GNM_REPO from .env, overriding the temporary .env file inside the test.",
+      "fix": "Saved, cleared, and restored GNM_REPO alongside SMIRK_REPO in tests/test_env.py.",
+      "commit": "336a2da",
+      "regression_test": "tests/test_env.py::TestEnvHelpers::test_resolve_project_paths_respects_env_override"
+    },
+    {
+      "id": "BUG-008",
+      "date": "2026-12-05",
+      "symptom": "AttributeError: np.float_ was removed in NumPy 2.0 when importing unmodified upstream src/FLAME/FLAME.py.",
+      "root_cause": "Unmodified upstream SMIRK FLAME.py assigns np.float = np.float_ at module load time, which fails under NumPy 2.x in Python 3.12.",
+      "fix": "Added ensure_numpy2_flame_compat() in smirk_gnm/runtime.py to restore missing NumPy 1.x aliases before importing FLAME without editing upstream SMIRK.",
+      "commit": "336a2da",
+      "regression_test": "scripts/train_encoder.py --stage teacher"
+    }
+  ]
+}
