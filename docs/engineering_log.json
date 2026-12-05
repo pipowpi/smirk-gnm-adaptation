@@ -222,6 +222,24 @@
       "fix": "Added ensure_numpy2_flame_compat() in smirk_gnm/runtime.py to restore missing NumPy 1.x aliases before importing FLAME without editing upstream SMIRK.",
       "commit": "336a2da",
       "regression_test": "scripts/train_encoder.py --stage teacher"
+    },
+    {
+      "id": "BUG-009",
+      "date": "2026-12-05",
+      "symptom": "FileNotFoundError for gnm/shape/data/landmarks/head_sparse_68.txt on Epoch 1 Step 1 of train_encoder.py.",
+      "root_cause": "Server gnm_source tarball omitted the gnm/shape/data/landmarks/ asset directory from upstream google/GNM.",
+      "fix": "Fetched head_sparse_68.txt from pinned google/GNM commit 846ab76b95d1 into gnm/shape/data/landmarks/.",
+      "commit": "env-asset",
+      "regression_test": "scripts/train_encoder.py --stage teacher"
+    },
+    {
+      "id": "BUG-010",
+      "date": "2026-12-05",
+      "symptom": "OSError: [Errno 16] Device or resource busy on tmp/pymp-* during PyTorch DataLoader worker teardown.",
+      "root_cause": "Server activation script pointed TMPDIR to NFS; Python multiprocessing sockets on NFS fail unlink during cleanup.",
+      "fix": "Exported TMPDIR=/tmp inside Makefile RUN_ENV so multiprocessing sockets stay on local disk.",
+      "commit": "next",
+      "regression_test": "make stage1 GPU=0"
     }
   ]
 }

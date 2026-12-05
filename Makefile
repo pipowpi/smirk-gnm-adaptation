@@ -3,9 +3,10 @@
 PYTHON ?= python
 GPU ?= 0
 
-# Load .env and export a deterministic PYTHONPATH before running any script.
+# Load .env and export a deterministic PYTHONPATH (with local /tmp for DataLoader sockets).
 define RUN_ENV
 set -a && [ -f .env ] && . ./.env && set +a && \
+export TMPDIR=/tmp && \
 export PYTHONPATH="$$PWD/src:$$SMIRK_REPO:$$GNM_REPO:$${PYTHONPATH:-}"
 endef
 
