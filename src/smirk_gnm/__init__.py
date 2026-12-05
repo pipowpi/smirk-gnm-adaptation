@@ -9,7 +9,7 @@ Submodules:
     - ``smirk_gnm.losses``: Differentiable losses for two-stage ``GNMEncoder`` training.
     - ``smirk_gnm.dataset``: Preprocessed face-crop dataset and standalone GNM masking helper.
 """
-from .env import git_metadata, load_env_file, resolve_project_paths
+from smirk_gnm.env import git_metadata, load_env_file, resolve_project_paths
 
 __all__ = [
     'git_metadata',

@@ -6,7 +6,7 @@ from typing import Dict, List, Tuple
 import numpy as np
 import torch
 
-from .constants import INTERNAL_MOUTH_GROUPS
+from smirk_gnm.constants import INTERNAL_MOUTH_GROUPS
 
 # Inner-lip landmark index pairs (upper, lower) in standard 68-landmark topology.
 LIP_CONTACT_PAIRS: Tuple[Tuple[int, int], ...] = ((61, 67), (62, 66), (63, 65))

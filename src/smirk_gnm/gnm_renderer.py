@@ -14,14 +14,14 @@ from torch import Tensor
 from src.renderer.renderer import Renderer
 from src.renderer.util import batch_orth_proj, face_vertices
 
-from .constants import (
+from smirk_gnm.constants import (
     DEFAULT_CAMERA_EXTENT,
     INTERNAL_MOUTH_GROUPS,
     NDC_SIGNS,
     SMIRK_ALBEDO_GRAY,
     SMIRK_IMAGE_SIZE,
 )
-from .geometry import build_skin_exterior_mask, get_vertex_group_tensor
+from smirk_gnm.geometry import build_skin_exterior_mask, get_vertex_group_tensor
 
 
 def compute_neutral_camera(

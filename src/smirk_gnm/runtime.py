@@ -10,7 +10,7 @@ from typing import Any, Dict, Optional, Tuple
 import cv2
 import numpy as np
 
-from .env import resolve_project_paths
+from smirk_gnm.env import resolve_project_paths
 
 
 @dataclass(frozen=True)
