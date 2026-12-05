@@ -1,0 +1,14 @@
+{
+  "run_name": "stage1_teacher_celeba_5k",
+  "stage": "teacher",
+  "dataset_rel": "processed/celeba_5k_v1",
+  "epochs": 15,
+  "batch_size": 8,
+  "num_workers": 4,
+  "head_lr": 0.0003,
+  "backbone_lr": 0.00003,
+  "freeze_backbone_epochs": 2,
+  "full_dims": false,
+  "device": "cuda",
+  "seed": 42
+}

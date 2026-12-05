@@ -41,27 +41,39 @@ from smirk_gnm.losses import (
 
 
 def parse_args() -> argparse.Namespace:
-    """Parse CLI arguments for two-stage GNMEncoder training."""
+    """Parse CLI arguments, optionally loading defaults from a ``--config`` JSON file."""
     defaults = resolve_project_paths()
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--stage', choices=['teacher', 'selfsup'], required=True)
-    parser.add_argument('--data-dir', type=Path, required=True, help='Preprocessed dataset dir with manifest.json')
-    parser.add_argument('--output-dir', type=Path, required=True)
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument('--config', type=Path, default=None)
+    pre_args, _ = pre.parse_known_args()
+
+    cfg: Dict[str, Any] = {}
+    if pre_args.config is not None:
+        cfg = json.loads(pre_args.config.read_text())
+
+    default_data_dir = (defaults['data_root'] / cfg['dataset_rel']) if 'dataset_rel' in cfg else None
+    default_out_dir = (defaults['output_root'] / cfg['run_name']) if 'run_name' in cfg else None
+    default_resume = (defaults['output_root'] / cfg['resume_rel']) if 'resume_rel' in cfg else None
+
+    parser = argparse.ArgumentParser(description=__doc__, parents=[pre])
+    parser.add_argument('--stage', choices=['teacher', 'selfsup'], default=cfg.get('stage'), required=('stage' not in cfg))
+    parser.add_argument('--data-dir', type=Path, default=default_data_dir, required=(default_data_dir is None), help='Preprocessed dataset dir with manifest.json')
+    parser.add_argument('--output-dir', type=Path, default=default_out_dir, required=(default_out_dir is None))
     parser.add_argument('--smirk-repo', type=Path, default=defaults['smirk_repo'])
     parser.add_argument('--gnm-repo', type=Path, default=defaults['gnm_repo'])
     parser.add_argument('--gnm-model', type=Path, default=defaults['gnm_model'])
     parser.add_argument('--smirk-checkpoint', type=Path, default=defaults['smirk_checkpoint'])
-    parser.add_argument('--flame-model', type=Path, default=None)
-    parser.add_argument('--resume', type=Path, default=None, help='Path to a GNMEncoder checkpoint (required for selfsup)')
-    parser.add_argument('--epochs', type=int, default=15)
-    parser.add_argument('--batch-size', type=int, default=16)
-    parser.add_argument('--num-workers', type=int, default=4)
-    parser.add_argument('--head-lr', type=float, default=3e-4)
-    parser.add_argument('--backbone-lr', type=float, default=3e-5)
-    parser.add_argument('--freeze-backbone-epochs', type=int, default=2)
-    parser.add_argument('--full-dims', action='store_true', help='Predict all 253/383 GNM dims instead of 170/350 facial subspace')
-    parser.add_argument('--device', choices=['cuda', 'cpu'], default='cuda')
-    parser.add_argument('--seed', type=int, default=42)
+    parser.add_argument('--flame-model', type=Path, default=defaults['flame_model'])
+    parser.add_argument('--resume', type=Path, default=default_resume, help='Path to a GNMEncoder checkpoint (required for selfsup)')
+    parser.add_argument('--epochs', type=int, default=cfg.get('epochs', 15))
+    parser.add_argument('--batch-size', type=int, default=cfg.get('batch_size', 16))
+    parser.add_argument('--num-workers', type=int, default=cfg.get('num_workers', 4))
+    parser.add_argument('--head-lr', type=float, default=cfg.get('head_lr', 3e-4))
+    parser.add_argument('--backbone-lr', type=float, default=cfg.get('backbone_lr', 3e-5))
+    parser.add_argument('--freeze-backbone-epochs', type=int, default=cfg.get('freeze_backbone_epochs', 2))
+    parser.add_argument('--full-dims', action='store_true', default=cfg.get('full_dims', False), help='Predict all 253/383 GNM dims instead of 170/350 facial subspace')
+    parser.add_argument('--device', choices=['cuda', 'cpu'], default=cfg.get('device', 'cuda'))
+    parser.add_argument('--seed', type=int, default=cfg.get('seed', 42))
     return parser.parse_args()
 
 

@@ -1,0 +1,15 @@
+{
+  "run_name": "stage2_selfsup_feed",
+  "stage": "selfsup",
+  "dataset_rel": "processed/feed_v1",
+  "resume_rel": "stage1_teacher_celeba_5k/best.pt",
+  "epochs": 10,
+  "batch_size": 8,
+  "num_workers": 4,
+  "head_lr": 0.0001,
+  "backbone_lr": 0.00001,
+  "freeze_backbone_epochs": 0,
+  "full_dims": false,
+  "device": "cuda",
+  "seed": 42
+}

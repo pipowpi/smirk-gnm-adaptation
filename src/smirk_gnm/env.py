@@ -60,11 +60,17 @@ def resolve_project_paths(env_path: Optional[Path] = None) -> Dict[str, Path]:
     gnm_repo = get_path('GNM_REPO', _DEFAULT_EXTERNAL_DIR / 'gnm')
     gnm_model = get_path('GNM_MODEL', Path.home() / '.cache/gnm/models/v3_0/gnm_head.npz')
     smirk_ckpt = get_path('SMIRK_CHECKPOINT', _default_smirk_checkpoint(smirk_repo))
+    flame_model = get_path('FLAME_MODEL', smirk_repo / 'assets/FLAME2020/generic_model.pkl')
+    data_root = get_path('DATA_ROOT', REPO_ROOT / 'data')
+    output_root = get_path('OUTPUT_ROOT', REPO_ROOT / 'outputs')
     return {
         'smirk_repo': smirk_repo,
         'gnm_repo': gnm_repo,
         'gnm_model': gnm_model,
         'smirk_checkpoint': smirk_ckpt,
+        'flame_model': flame_model,
+        'data_root': data_root,
+        'output_root': output_root,
     }
 
 
