@@ -24,7 +24,7 @@ The adaptation proceeds in two phases:
 ```text
 smirk-gnm/
 ├── src/smirk_gnm/        # Core modules (env, geometry, gnm_encoder, gnm_renderer, losses, dataset, heatmap)
-├── scripts/              # CLI entrypoints (fit_single, prepare_dataset, train_encoder, infer_encoder, checks)
+├── scripts/              # CLI entrypoints (fit_single, prepare_dataset, train_encoder, demo_gnm, infer_encoder, checks)
 ├── tests/                # Unit tests (test_env, test_geometry, test_heatmap, test_losses)
 ├── configs/              # Path template and environment specs (baseline server + modern local)
 ├── patches/              # Upstream SMIRK patch for modern/Mac local runs only
@@ -75,8 +75,8 @@ python scripts/train_encoder.py --stage teacher --data-dir outputs/dataset --out
 # 3. Stage 2: Pure self-supervised fine-tuning (zero FLAME)
 python scripts/train_encoder.py --stage selfsup --data-dir outputs/dataset --resume outputs/stage1_teacher/best.pt --output-dir outputs/stage2_selfsup --epochs 10
 
-# 4. Standalone zero-FLAME inference
-python scripts/infer_encoder.py --encoder-checkpoint outputs/stage2_selfsup/best.pt --images "$SMIRK_REPO/samples/test_image1.png" --output-dir outputs/infer
+# 4. Standalone zero-FLAME demo (mirrors upstream SMIRK demo.py CLI)
+python scripts/demo_gnm.py --input_path "$SMIRK_REPO/samples/test_image1.png" --encoder_checkpoint outputs/stage2_selfsup/best.pt --crop --use_smirk_generator --out_path outputs/demo_gnm
 ```
 
 ## Phase 1 Benchmark (`docs/results/phase1_hockey_mask/`)
