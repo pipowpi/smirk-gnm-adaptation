@@ -37,6 +37,7 @@ from smirk_gnm.runtime import (
     ensure_numpy2_flame_compat,
     load_frozen_smirk_generator,
     load_torch_checkpoint,
+    preload_gnm_landmarks_on_device,
 )
 from smirk_gnm.losses import (
     default_landmark_weights,
@@ -246,6 +247,7 @@ def main() -> None:
     # GNM is a dataclass-based module whose weights are never passed to the optimizer.
     gnm = gnm_pytorch.GNM.from_custom_file(str(args.gnm_model.resolve())).to(device).eval()
     landmark_type = gnm_pytorch.GNMLandmarksType.HEAD_SPARSE_68
+    preload_gnm_landmarks_on_device(gnm, landmark_type, device)
 
     gnm_renderer = GNMRenderer(gnm).to(device).eval()
     initial_camera = compute_neutral_camera(gnm, gnm_renderer.vertex_ids)

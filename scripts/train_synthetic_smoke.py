@@ -66,6 +66,7 @@ def main() -> None:
     from src.renderer.util import batch_orth_proj
     from smirk_gnm.gnm_encoder import GNMEncoder
     from smirk_gnm.gnm_renderer import GNMRenderer, compute_neutral_camera
+    from smirk_gnm.runtime import preload_gnm_landmarks_on_device
 
     torch.manual_seed(123)
     device = torch.device('cuda')
@@ -85,6 +86,7 @@ def main() -> None:
         branch.encoder.requires_grad_(False)
 
     landmark_type = gnm_pytorch.GNMLandmarksType.HEAD_SPARSE_68
+    preload_gnm_landmarks_on_device(model, landmark_type, device)
     image, target_landmarks = make_synthetic_target(
         model, renderer, camera, encoder.head_joint, device, landmark_type
     )

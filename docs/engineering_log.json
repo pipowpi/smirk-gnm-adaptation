@@ -238,8 +238,17 @@
       "symptom": "OSError: [Errno 16] Device or resource busy on tmp/pymp-* during PyTorch DataLoader worker teardown.",
       "root_cause": "Server activation script pointed TMPDIR to NFS; Python multiprocessing sockets on NFS fail unlink during cleanup.",
       "fix": "Exported TMPDIR=/tmp inside Makefile RUN_ENV so multiprocessing sockets stay on local disk.",
-      "commit": "next",
+      "commit": "ca1d324",
       "regression_test": "make stage1 GPU=0"
+    },
+    {
+      "id": "BUG-011",
+      "date": "2026-12-05",
+      "symptom": "RuntimeError: Expected all tensors to be on the same device (cuda:0 and cpu) inside gnm.vertices_and_landmarks().",
+      "root_cause": "Upstream gnm_xnp.py caches landmark config.indices and config.weights as CPU tensors and passes them into torch.index_select on CUDA vertices.",
+      "fix": "Added preload_gnm_landmarks_on_device() in smirk_gnm/runtime.py to cache landmark indices and weights on target device before forward passes without editing gnm_source.",
+      "commit": "next",
+      "regression_test": "scripts/train_encoder.py --stage teacher"
     }
   ]
 }

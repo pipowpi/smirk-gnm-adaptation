@@ -109,6 +109,24 @@ def load_torch_checkpoint(path: Path) -> Dict[str, Any]:
         return torch.load(path, map_location='cpu')
 
 
+def preload_gnm_landmarks_on_device(gnm: Any, landmark_type: Any, device: Any) -> None:
+    """Cache GNM landmark barycentric indices and weights on ``device`` (CUDA-safe).
+
+    Upstream ``gnm.vertices_and_landmarks()`` caches ``config.indices`` and
+    ``config.weights`` on CPU, causing a device mismatch inside ``torch.index_select``
+    when ``gnm`` runs on CUDA. Pre-populating ``gnm._landmarks`` on ``device`` fixes
+    this without modifying upstream ``gnm_source``.
+    """
+    import torch
+    from gnm.shape import gnm_landmarks
+
+    config = gnm_landmarks.load_landmarks(landmark_type)
+    gnm._landmarks[landmark_type] = (
+        torch.as_tensor(config.indices, dtype=torch.long, device=device),
+        torch.as_tensor(config.weights, dtype=torch.float32, device=device),
+    )
+
+
 def ensure_numpy2_flame_compat() -> None:
     """Restore NumPy 1.x aliases read by unmodified upstream ``src/FLAME/FLAME.py`` under NumPy 2.x.
 
