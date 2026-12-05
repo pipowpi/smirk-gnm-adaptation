@@ -1,6 +1,54 @@
 {
-  "schema_version": "1.0",
-  "description": "Structured engineering ledger tracking milestones, design reasons, bugs, root causes, fixes, and commits for smirk-gnm.",
+  "schema_version": "1.1",
+  "description": "Structured engineering ledger tracking architectural decisions (ADRs), milestones, bugs, root causes, fixes, and commits for smirk-gnm. Raw training runs stay out of Git in $OUTPUT_ROOT.",
+  "decisions": [
+    {
+      "id": "DEC-001",
+      "date": "2026-12-04",
+      "topic": "3D mesh front-face truncation",
+      "choice": "Use GNM's native hockey_mask vertex group (8,870 triangles, zero FLAME dependency).",
+      "alternatives": [
+        "FLAME nearest-neighbor triangle transfer (produced jagged boundary edges)",
+        "2D FLAME silhouette clipping (0.0070-0.0114 face MAE, but requires FLAME at inference)"
+      ],
+      "tradeoff": "Standalone hockey_mask adds ~0.002 RGB face MAE (0.0092-0.0133 vs 0.0070-0.0114) while removing FLAME completely at inference (96.2%-96.9% silhouette IoU). Approved by TA.",
+      "commit": "9846b9c"
+    },
+    {
+      "id": "DEC-002",
+      "date": "2026-12-04",
+      "topic": "Server runtime environments",
+      "choice": "Run the entire adapted SMIRK+GNM pipeline in Python 3.12 (smirk-gnm, PyTorch 2.7.1+cu128) while keeping Python 3.9 (smirk-baseline) untouched as a FLAME reference.",
+      "alternatives": [
+        "Backport Google GNM to Python 3.9 (requires modifying upstream GNM)",
+        "Split encoder/GNM/translator across two Python processes (breaks end-to-end autograd)"
+      ],
+      "tradeoff": "Requires chumpy-free generic_model_numpy.pkl and runtime NumPy 2 compat shim for Stage 1 FLAME teacher, but leaves upstream SMIRK code untouched and enables apples-to-apples FLAME vs GNM evaluation in one env.",
+      "commit": "c31bfe9"
+    },
+    {
+      "id": "DEC-003",
+      "date": "2026-12-04",
+      "topic": "GNMEncoder parameter subspace",
+      "choice": "Predict restricted facial dims (170 head_* identity + 350 eye/lower-face expression + 6 head pose/camera) and scatter into full 253/383 GNM tensors.",
+      "alternatives": [
+        "Predict full 253 identity + 383 expression dims (includes neck/ear/internal-mouth dims invisible in hockey_mask)"
+      ],
+      "tradeoff": "Reduces dead degrees of freedom and overfitting while matching the Phase 1 validated subspace. Full-dim mode remains available via --full-dims.",
+      "commit": "9707f26"
+    },
+    {
+      "id": "DEC-004",
+      "date": "2026-12-04",
+      "topic": "Two-stage GNMEncoder training and dataset strategy",
+      "choice": "Stage 1 FLAME teacher render warm-start on CelebA 5k (broad identity/pose), followed by Stage 2 zero-FLAME self-supervised fine-tuning on FEED (rich expressions, subject-grouped split).",
+      "alternatives": [
+        "Pure self-supervised training from random linear heads (high risk of collapsing outside frozen SmirkGenerator's shading/camera manifold)"
+      ],
+      "tradeoff": "Uses frozen FLAME teacher only in Stage 1 for fast convergence onto SmirkGenerator's manifold; Stage 2 and inference use zero FLAME.",
+      "commit": "23c9857"
+    }
+  ],
   "steps": [
     {
       "id": "STEP-001",
