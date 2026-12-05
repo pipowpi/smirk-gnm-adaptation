@@ -1,22 +1,24 @@
-# Baseline SMIRK Environment (Server GPU)
+# Server GPU Environments (`smirk-gnm` and `smirk-baseline`)
 
-Primary environment for project training and inference. Runs against an unmodified upstream SMIRK checkout with its baseline dependency stack.
+The server keeps two isolated environments so the adapted GNM pipeline runs end-to-end in one environment while preserving an untouched SMIRK + FLAME reference.
 
-## Stack
+## 1. `smirk-gnm` (Primary Training, Fitting, and Inference)
 
-- **Target role**: GPU training (`GNMEncoder`) and evaluation/inference
-- **SMIRK**: `https://github.com/georgeretsi/smirk.git` @ `c7de404c4389` (unmodified, no patch)
-- **GNM**: `gnm-shape @ git+https://github.com/google/GNM.git@846ab76b95d1b374fe1aa4685135f4996d27778b#subdirectory=gnm/shape`
-- **Python / PyTorch / PyTorch3D**: Upstream SMIRK baseline `requirements.txt` and CUDA stack
+Runs the entire adapted SMIRK + GNM pipeline (plus chumpy-free FLAME for Stage 1 teacher supervision and side-by-side comparisons). GNM's source requires Python >= 3.12.
 
-## Expected Assets
+- **Python**: `3.12`
+- **PyTorch / TorchVision**: `torch 2.7.1+cu128`, `torchvision 0.22.1+cu128`
+- **PyTorch3D**: `0.7.9` (built from source with CUDA)
+- **SMIRK**: `https://github.com/georgeretsi/smirk.git` @ `c7de404c4389` (unmodified)
+- **GNM**: `https://github.com/google/GNM.git` @ `846ab76b95d1` (PyTorch backend)
+- **Core packages**: `timm`, `opencv-python`, `scipy`, `trimesh`, `scikit-image`, `mediapipe`
+- **Expected assets**: `SMIRK_em1.pt`, `generic_model_numpy.pkl` (chumpy-free FLAME pickle for Python 3.12), `assets/face_landmarker.task`, `gnm_head.npz`
 
-- `trained_models/SMIRK_em1.pt`
-- `assets/FLAME2020/generic_model.pkl`
-- `assets/face_landmarker.task`
-- `gnm_head.npz`
+## 2. `smirk-baseline` (Untouched FLAME Reference)
 
-## Notes
+Preserved read-only as a known-good upstream SMIRK + FLAME baseline for side-by-side comparison. Not required at runtime by the adapted GNM pipeline.
 
-- `scripts/fit_single.py` defaults to `--device cuda` when CUDA is available, loads `datasets.base_dataset.create_mask`, and resolves `trained_models/SMIRK_em1.pt` and `assets/FLAME2020/generic_model.pkl` automatically.
-- `torch.load` automatically falls back when `weights_only=True` is not supported by older PyTorch versions.
+- **Python**: `3.9.23`
+- **PyTorch / TorchVision**: `torch 2.0.1+cu117`, `torchvision 0.15.2`
+- **PyTorch3D**: `0.7.4`
+- **FLAME**: Original `assets/FLAME2020/generic_model.pkl` with `chumpy`
