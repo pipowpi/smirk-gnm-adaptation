@@ -8,54 +8,20 @@ from __future__ import annotations
 
 from typing import Dict, Optional
 
-import numpy as np
 import torch
 from torch import Tensor
 
 from src.renderer.renderer import Renderer
 from src.renderer.util import batch_orth_proj, face_vertices
 
-SMIRK_IMAGE_SIZE = 224
-SMIRK_ALBEDO_GRAY = 180.0 / 255.0
-NDC_SIGNS = (1.0, -1.0, -1.0)
-DEFAULT_CAMERA_EXTENT = 1.6
-INTERNAL_MOUTH_GROUPS = ('mouth_sock', 'tongue', 'gums', 'teeth')
-
-
-def get_vertex_group_tensor(model: object, name: str) -> Tensor:
-    """Read a GNM vertex group safely whether ``model`` is on CPU or CUDA.
-
-    Upstream ``model.vertex_group(name)`` calls ``np.array(...)`` on the stored
-    tensor, which fails once ``model`` has been moved to CUDA.
-    """
-    if hasattr(model, 'vertex_groups') and hasattr(model, '_vertex_group_names_lookup'):
-        group_idx = model._vertex_group_names_lookup[name]
-        return torch.as_tensor(model.vertex_groups[group_idx]).detach()
-    return torch.as_tensor(model.vertex_group(name)).detach()
-
-
-def build_skin_exterior_mask(
-    model: object,
-    exclude_eyes: bool = True,
-    exclude_ears: bool = True,
-) -> np.ndarray:
-    """Return a boolean mask over GNM vertices for exterior facial skin.
-
-    Excludes internal oral cavity groups (mouth sock, tongue, gums, teeth)
-    and optionally eyes and ears.
-    """
-    def _group_cpu(name: str) -> np.ndarray:
-        return get_vertex_group_tensor(model, name).cpu().numpy()
-
-    mask = _group_cpu('skin_exterior') > 0.5
-    excluded = list(INTERNAL_MOUTH_GROUPS)
-    if exclude_eyes:
-        excluded.append('eyes')
-    if exclude_ears:
-        excluded.append('ears')
-    for group_name in excluded:
-        mask &= _group_cpu(group_name) < 0.5
-    return mask
+from .constants import (
+    DEFAULT_CAMERA_EXTENT,
+    INTERNAL_MOUTH_GROUPS,
+    NDC_SIGNS,
+    SMIRK_ALBEDO_GRAY,
+    SMIRK_IMAGE_SIZE,
+)
+from .geometry import build_skin_exterior_mask, get_vertex_group_tensor
 
 
 def compute_neutral_camera(

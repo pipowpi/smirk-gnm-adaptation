@@ -30,18 +30,15 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / 'src'))
 
 from smirk_gnm.env import git_metadata, resolve_project_paths
+from smirk_gnm.constants import SMIRK_ALBEDO_GRAY, SMIRK_IMAGE_SIZE
 from smirk_gnm.geometry import (
+    build_skin_exterior_mask,
     compute_vertex_normals,
     contact_targets as apply_lip_contact,
     error_stats,
+    get_vertex_group_tensor,
     similarity,
     so3_exp,
-)
-from smirk_gnm.gnm_renderer import (
-    SMIRK_ALBEDO_GRAY,
-    SMIRK_IMAGE_SIZE,
-    build_skin_exterior_mask,
-    get_vertex_group_tensor,
 )
 
 # Landmark index groups in the standard 68-point facial topology.

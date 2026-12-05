@@ -11,7 +11,7 @@ from PIL import Image
 from torch import Tensor
 from torch.utils.data import Dataset
 
-from .gnm_renderer import SMIRK_IMAGE_SIZE
+from .constants import SMIRK_IMAGE_SIZE
 
 
 class FaceCropDataset(Dataset):

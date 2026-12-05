@@ -23,7 +23,7 @@ sys.path.insert(0, str(REPO_ROOT / 'src'))
 
 from smirk_gnm.dataset import build_gnm_masked_input
 from smirk_gnm.env import resolve_project_paths
-from smirk_gnm.gnm_renderer import SMIRK_IMAGE_SIZE
+from smirk_gnm.constants import SMIRK_IMAGE_SIZE
 
 IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp'}
 

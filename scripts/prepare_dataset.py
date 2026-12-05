@@ -17,7 +17,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / 'src'))
 
 from smirk_gnm.env import git_metadata, resolve_project_paths
-from smirk_gnm.gnm_renderer import SMIRK_IMAGE_SIZE
+from smirk_gnm.constants import SMIRK_IMAGE_SIZE
 
 IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp'}
 
