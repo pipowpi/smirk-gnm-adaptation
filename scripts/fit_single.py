@@ -31,6 +31,7 @@ sys.path.insert(0, str(REPO_ROOT / 'src'))
 
 from smirk_gnm.env import git_metadata, resolve_project_paths
 from smirk_gnm.constants import SMIRK_ALBEDO_GRAY, SMIRK_IMAGE_SIZE
+from smirk_gnm.runtime import create_face_hull_mask
 from smirk_gnm.geometry import (
     build_skin_exterior_mask,
     compute_vertex_normals,
@@ -1415,10 +1416,7 @@ def main() -> None:
     from src.renderer.renderer import Renderer
     from src.renderer.util import face_vertices
     from src.smirk_generator import SmirkGenerator
-    try:
-        from datasets.base_dataset import create_mask
-    except ImportError:
-        from utils.image_utils import create_mask
+    create_mask = create_face_hull_mask
     from utils.mediapipe_utils import run_mediapipe
 
     checkpoint_path = resolve_checkpoint_path(args.smirk, args.checkpoint)

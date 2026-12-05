@@ -20,9 +20,15 @@ from skimage.transform import estimate_transform, warp
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / 'src'))
 
+from smirk_gnm.constants import SMIRK_IMAGE_SIZE
 from smirk_gnm.dataset import build_gnm_masked_input
 from smirk_gnm.env import resolve_project_paths
-from smirk_gnm.constants import SMIRK_IMAGE_SIZE
+from smirk_gnm.runtime import (
+    bootstrap_external_repos,
+    create_face_hull_mask,
+    load_frozen_smirk_generator,
+    load_torch_checkpoint,
+)
 
 
 def parse_args() -> argparse.Namespace:
@@ -40,12 +46,7 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def load_torch_checkpoint(path: Path) -> Dict[str, Any]:
-    """Load a PyTorch checkpoint safely across PyTorch 1.x and 2.x versions."""
-    try:
-        return torch.load(path, map_location='cpu', weights_only=True)
-    except TypeError:
-        return torch.load(path, map_location='cpu')
+# Checkpoint loading and frozen SmirkGenerator setup live in smirk_gnm.runtime.
 
 
 def crop_input_image(path: Path, run_mediapipe: Any) -> Tuple[torch.Tensor, np.ndarray]:
@@ -92,19 +93,15 @@ def main() -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     image_paths = [path.resolve() for path in args.images]
 
-    sys.path[:0] = [str(gnm_repo), str(smirk_repo), str(REPO_ROOT / 'src')]
-    os.chdir(smirk_repo)
+    bootstrap_external_repos(smirk_repo, gnm_repo, chdir_smirk=True)
 
     from gnm.shape import gnm_pytorch
     import src.utils.masking as masking_module
-    from src.smirk_generator import SmirkGenerator
-    try:
-        from datasets.base_dataset import create_mask
-    except ImportError:
-        from utils.image_utils import create_mask
     from utils.mediapipe_utils import run_mediapipe
     from smirk_gnm.gnm_encoder import GNMEncoder
     from smirk_gnm.gnm_renderer import GNMRenderer, compute_neutral_camera
+
+    create_mask = create_face_hull_mask
 
     gnm = gnm_pytorch.GNM.from_custom_file(str(args.gnm_model.resolve())).to(device).eval()
     gnm_renderer = GNMRenderer(gnm).to(device).eval()
@@ -116,13 +113,7 @@ def main() -> None:
     encoder.load_state_dict(enc_ckpt.get('encoder_state_dict', enc_ckpt), strict=True)
 
     smirk_ckpt = load_torch_checkpoint(args.smirk_checkpoint.resolve())
-    generator = SmirkGenerator(in_channels=6, out_channels=3, init_features=32, res_blocks=5).to(device).eval()
-    gen_weights = {
-        key[len('smirk_generator.'):]: val
-        for key, val in smirk_ckpt.items()
-        if key.startswith('smirk_generator.')
-    }
-    generator.load_state_dict(gen_weights, strict=True)
+    generator = load_frozen_smirk_generator(smirk_ckpt, device)
 
     rows: List[np.ndarray] = []
     with torch.no_grad():
