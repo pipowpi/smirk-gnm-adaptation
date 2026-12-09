@@ -216,7 +216,7 @@
       "id": "STEP-019",
       "date": "2026-12-09",
       "type": "feature",
-      "commit": "next",
+      "commit": "42c368c",
       "ref": "feat/gnm-encoder-training",
       "summary": "Added scripts/extract_feed_frames.py (uniform FEED video frame sampler skipping tongue_* by default with resumable Google Drive folder streaming + --delete-raw cleanup), added --freeze-shape and --stage1-anchor-weight (zero-FLAME Stage 1 identity/camera anchor) to scripts/train_encoder.py, updated configs/experiments/stage2_selfsup_feed.json, and added stdlib regression tests.",
       "reason": "Prepare Stage 2 zero-FLAME expressive fine-tuning on FEED without storing 135 GB of raw MP4s and prevent identity-expression entanglement or camera drift on 17 subjects."
@@ -348,6 +348,15 @@
       "fix": "Replaced global SSIM with 11x11 F.avg_pool2d local SSIM, added mouth-ROI L1 and per-region NME, and isolated GPU model+renderer timing in scripts/eval_encoder.py.",
       "commit": "ea53a1f",
       "regression_test": "make eval GPU=0"
+    },
+    {
+      "id": "BUG-015",
+      "date": "2026-12-09",
+      "symptom": "gdown failed with unrecognized argument --remaining-ok and treated FEED ID_1.zip file URLs as Google Drive folders.",
+      "root_cause": "FEED subjects are shared as individual Drive zip files (/file/d/<id>/view) rather than folders, and the installed gdown CLI does not support --remaining-ok.",
+      "fix": "Updated scripts/extract_feed_frames.py with parse_gdrive_url() to detect file vs folder links, removed --remaining-ok, and added selective zip/tar unpacking (skipping tongue_* videos and deleting the archive immediately).",
+      "commit": "next",
+      "regression_test": "tests/test_extract_feed_frames.py"
     }
   ]
 }

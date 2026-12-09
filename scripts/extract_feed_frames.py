@@ -5,9 +5,9 @@ Supports three workflows:
    ``python scripts/extract_feed_frames.py --input-dir /path/to/feed_raw --output-dir "$DATA_ROOT/raw/feed"``
 2. Single subject folder (``ID_1/*.mp4``):
    ``python scripts/extract_feed_frames.py --input-dir /path/to/ID_1 --subject-id ID_1 --output-dir "$DATA_ROOT/raw/feed"``
-3. Direct Google Drive folder streaming with automatic cleanup (``--delete-raw``):
+3. Direct Google Drive file (``.zip``) or folder streaming with automatic cleanup (``--delete-raw``):
    ``python scripts/extract_feed_frames.py --gdrive-urls-file feed_urls.txt --output-dir "$DATA_ROOT/raw/feed" --delete-raw``
-   where ``feed_urls.txt`` has one ``<subject_id> <gdrive_folder_url>`` per line.
+   where ``feed_urls.txt`` has one ``<subject_id> <gdrive_url_or_id>`` per line.
 
 By default, skips ``tongue_*`` videos because GNM's ``hockey_mask`` excludes internal
 tongue geometry, and uniformly samples ``--frames-per-video`` frames per MP4 into
@@ -17,11 +17,14 @@ strictly subject-disjoint train/val splits.
 from __future__ import annotations
 
 import argparse
+import re
 import shutil
 import subprocess
 import sys
+import tarfile
+import zipfile
 from pathlib import Path
-from typing import List, Optional, Sequence, Tuple
+from typing import List, Sequence, Tuple
 
 VIDEO_EXTENSIONS = {'.mp4', '.mov', '.avi', '.mkv'}
 
@@ -31,19 +34,19 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--input-dir', type=Path, default=None, help='Local dir containing subject subdirs (ID_1/...) or MP4s')
     parser.add_argument('--subject-id', type=str, default=None, help='Explicit subject ID when --input-dir or --gdrive-url points to one subject')
-    parser.add_argument('--gdrive-url', type=str, default=None, help='Google Drive folder URL for a single subject (requires gdown)')
+    parser.add_argument('--gdrive-url', type=str, default=None, help='Google Drive file (.zip) or folder URL/ID for a single subject (requires gdown)')
     parser.add_argument(
         '--gdrive-urls-file',
         type=Path,
         default=None,
-        help='Text file with "<subject_id> <gdrive_folder_url>" per line for resumable stream-and-delete extraction',
+        help='Text file with "<subject_id> <gdrive_url_or_id>" per line for resumable stream-and-delete extraction',
     )
     parser.add_argument('--output-dir', type=Path, required=True, help='Destination root (writes <output_dir>/<subject_id>/*.jpg)')
     parser.add_argument('--frames-per-video', type=int, default=50, help='Uniformly sampled frames to extract per video')
     parser.add_argument('--views', nargs='+', default=['C', 'L', 'R'], help='Camera view suffixes to include (e.g. C L R or C)')
     parser.add_argument('--include-tongue', action='store_true', help='Include tongue_em/tongue_rot videos (skipped by default for hockey_mask)')
     parser.add_argument('--jpeg-quality', type=int, default=95, help='Output JPEG quality (1-100)')
-    parser.add_argument('--delete-raw', action='store_true', help='Delete downloaded raw MP4 folder after extracting each subject')
+    parser.add_argument('--delete-raw', action='store_true', help='Delete downloaded raw archive/videos after extracting each subject')
     parser.add_argument('--overwrite', action='store_true', help='Re-extract subjects even if output frames already exist')
     return parser.parse_args()
 
@@ -72,13 +75,26 @@ def uniform_frame_indices(total_frames: int, target_count: int) -> List[int]:
         return []
     if total_frames <= target_count:
         return list(range(total_frames))
-    # Avoid very first/last fade frames by sampling cleanly across [0, total_frames - 1].
     step = (total_frames - 1) / float(target_count - 1) if target_count > 1 else 0.0
     return sorted({int(round(i * step)) for i in range(target_count)})
 
 
+def parse_gdrive_url(url: str) -> Tuple[str, str]:
+    """Classify a Google Drive URL as ``('folder', url)`` or ``('file', file_id_or_url)``."""
+    cleaned = url.strip()
+    if '/folders/' in cleaned:
+        return 'folder', cleaned
+    match = re.search(r'/file/d/([A-Za-z0-9_-]+)', cleaned)
+    if match:
+        return 'file', match.group(1)
+    match = re.search(r'[?&]id=([A-Za-z0-9_-]+)', cleaned)
+    if match:
+        return 'file', match.group(1)
+    return 'file', cleaned
+
+
 def parse_gdrive_urls_file(path: Path) -> List[Tuple[str, str]]:
-    """Parse ``<subject_id> <gdrive_folder_url>`` lines, ignoring comments and blanks."""
+    """Parse ``<subject_id> <gdrive_url_or_id>`` lines, ignoring comments and blanks."""
     entries: List[Tuple[str, str]] = []
     for lineno, raw in enumerate(path.read_text().splitlines(), start=1):
         line = raw.strip()
@@ -145,21 +161,76 @@ def extract_subject_folder(
     return saved
 
 
-def download_gdrive_folder(url: str, staging_dir: Path) -> None:
-    """Download a Google Drive subject folder using ``gdown --folder``."""
+def unpack_matching_archives(
+    staging_dir: Path,
+    allowed_views: Sequence[str],
+    include_tongue: bool,
+) -> int:
+    """Selectively unpack matching videos from downloaded zip/tar archives and remove the archive."""
+    unpacked = 0
+    for path in sorted(staging_dir.iterdir()):
+        if not path.is_file():
+            continue
+        if zipfile.is_zipfile(path):
+            with zipfile.ZipFile(path, 'r') as zf:
+                for info in zf.infolist():
+                    if info.is_dir() or '__MACOSX' in info.filename:
+                        continue
+                    member_path = Path(info.filename)
+                    if not should_include_video(member_path, allowed_views, include_tongue):
+                        continue
+                    dest = staging_dir / member_path.name
+                    with zf.open(info, 'r') as src, dest.open('wb') as dst:
+                        shutil.copyfileobj(src, dst)
+                    unpacked += 1
+            path.unlink()
+            print(f'Unpacked {unpacked} matching videos from {path.name} and removed archive', flush=True)
+        elif tarfile.is_tarfile(path):
+            with tarfile.open(path, 'r:*') as tf:
+                for member in tf.getmembers():
+                    if not member.isfile() or '__MACOSX' in member.name:
+                        continue
+                    member_path = Path(member.name)
+                    if not should_include_video(member_path, allowed_views, include_tongue):
+                        continue
+                    extracted = tf.extractfile(member)
+                    if extracted is None:
+                        continue
+                    dest = staging_dir / member_path.name
+                    with extracted, dest.open('wb') as dst:
+                        shutil.copyfileobj(extracted, dst)
+                    unpacked += 1
+            path.unlink()
+            print(f'Unpacked {unpacked} matching videos from {path.name} and removed archive', flush=True)
+    return unpacked
+
+
+def download_gdrive_source(
+    url: str,
+    staging_dir: Path,
+    allowed_views: Sequence[str],
+    include_tongue: bool,
+) -> None:
+    """Download a Google Drive file (e.g. ``ID_1.zip``) or folder via ``gdown``."""
     if shutil.which('gdown') is None:
         raise RuntimeError(
             'gdown is not installed. Install it with: pip install gdown '
             '(or use rclone for authenticated Drive transfers).'
         )
     staging_dir.mkdir(parents=True, exist_ok=True)
-    cmd = ['gdown', '--folder', '--remaining-ok', url, '-O', str(staging_dir)]
+    kind, target = parse_gdrive_url(url)
+    if kind == 'folder':
+        cmd = ['gdown', '--folder', target, '-O', str(staging_dir)]
+    else:
+        cmd = ['gdown', '--continue', target, '-O', f'{staging_dir}/']
     print(f'Running: {" ".join(cmd)}', flush=True)
     subprocess.run(cmd, check=True)
+    if kind == 'file':
+        unpack_matching_archives(staging_dir, allowed_views, include_tongue)
 
 
 def main() -> None:
-    """Run FEED frame extraction from local directories or Google Drive subject folders."""
+    """Run FEED frame extraction from local directories or Google Drive files/folders."""
     args = parse_args()
     output_dir = args.output_dir.resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -184,7 +255,7 @@ def main() -> None:
 
             stage_dir = staging_root / subject_id
             try:
-                download_gdrive_folder(url, stage_dir)
+                download_gdrive_source(url, stage_dir, args.views, args.include_tongue)
                 total_saved += extract_subject_folder(
                     stage_dir,
                     subject_id,
