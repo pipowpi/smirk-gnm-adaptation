@@ -252,10 +252,19 @@
       "id": "STEP-023",
       "date": "2026-12-09",
       "type": "feature",
-      "commit": "next",
+      "commit": "ea066ee",
       "ref": "feat/gnm-encoder-training",
       "summary": "Added translation-invariant brow_detail_loss (inner-brow pinch, brow-edge slopes, and relative brow-to-eye tilt) in src/smirk_gnm/losses.py, added --freeze-expression-backbone, --brow-detail-weight, and zero-FLAME expression-cycle consistency (--cycle-weight) in scripts/train_encoder.py, and added parallel 2-GPU ablation configs stage1_teacher_expressive.json and stage2_selfsup_cycle.json with unit tests.",
       "reason": "Visual audit of test_image1 revealed brow-furrow and extreme-scowl damping starting in Stage 1 (neutral CelebA+FFHQ data + early expression backbone unfreezing) and continuing in Stage 2 (zero brow weights + no cycle consistency)."
+    },
+    {
+      "id": "STEP-024",
+      "date": "2026-12-09",
+      "type": "experiment",
+      "commit": "ea066ee",
+      "ref": "feat/gnm-encoder-training",
+      "summary": "Completed 10-epoch Stage 2 ablation stage2_selfsup_cycle (GPU 1, brow_detail_weight=4.0, cycle_weight=0.05, resuming stage1_teacher_celeba_ffhq_20k/best.pt): Ep 1 train_total=0.31260 val_total=0.78861 val_recon=0.06461 val_lm=0.00306 val_lip=0.00176 val_brow=0.00453 val_cyc=12.75341 val_perc=0.3460 val_anc=0.00165 replay_recon=0.07446 replay_lm=0.00148 (369.8s) -> Ep 10 train_total=0.17941 val_total=0.18938 val_recon=0.05578 val_lm=0.00214 val_lip=0.00092 val_brow=0.00213 val_cyc=1.49354 val_perc=0.3033 val_anc=0.00103 replay_recon=0.06809 replay_lm=0.00069 (371.5s). Regressed vs stage2_selfsup_feed (val_recon 0.05578 vs 0.04468, val_lm 0.00214 vs 0.00139, val_lip 0.00092 vs 0.00040) due to cycle loss scale mismatch and self-rolled expression amplitude collapse (see BUG-016).",
+      "reason": "Record negative ablation result and diagnose why uncalibrated self-rolled expression cycle MSE degraded landmark and reconstruction accuracy."
     }
   ],
   "bugs": [
@@ -393,6 +402,15 @@
       "fix": "Updated scripts/extract_feed_frames.py with parse_gdrive_url() to detect file vs folder links, removed --remaining-ok, and added selective zip/tar unpacking (skipping tongue_* videos and deleting the archive immediately).",
       "commit": "d55f23d",
       "regression_test": "tests/test_extract_feed_frames.py"
+    },
+    {
+      "id": "BUG-016",
+      "date": "2026-12-09",
+      "symptom": "stage2_selfsup_cycle degraded val_recon (0.04468->0.05578), val_lm (0.00139->0.00214), and val_lip (0.00040->0.00092) compared to stage2_selfsup_feed while val_cyc collapsed from 12.75341 to 1.49354.",
+      "root_cause": "Raw MSE across 350 GNM expression dims started at 12.75, so cycle_weight=0.05 contributed 0.638 (over 10x larger than val_recon). Because expr_target was rolled from the encoder own detached predictions without vertex pixel transfer, the dominant cycle loss rewarded shrinking expression vector norms globally to reduce MSE.",
+      "fix": "Logged and isolated; future cycle runs should either use a fixed FEED expression template bank with vertex pixel transfer and ~20x smaller weight (~0.002) or test brow_detail_weight cleanly with cycle_weight=0.0 first.",
+      "commit": "open",
+      "regression_test": "stage2_selfsup_cycle ablation log"
     }
   ]
 }
