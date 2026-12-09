@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 try:
     import torch
     from smirk_gnm.losses import (
+        brow_detail_loss,
         build_mouth_roi_mask_batch,
         default_landmark_weights,
         gnm_parameter_prior,
@@ -90,6 +91,22 @@ class TestLossHelpers(unittest.TestCase):
         loss.backward()
         self.assertEqual(float(rot.grad[:, 0].abs().sum().item()), 0.0)
         self.assertGreater(float(rot.grad[:, 1].abs().sum().item()), 0.0)
+
+    def test_brow_detail_loss_is_shift_invariant_and_detects_furrow(self) -> None:
+        target = torch.zeros((2, 68, 2))
+        target[:, 17:27, 0] = torch.linspace(-0.4, 0.4, 10)
+        shifted = target.clone()
+        shifted[:, 17:27, 1] += 0.15
+        self.assertAlmostEqual(float(brow_detail_loss(shifted, target).item()), 0.0, places=6)
+
+        furrowed = target.clone().detach().requires_grad_(True)
+        with torch.no_grad():
+            furrowed[:, 21, 0] += 0.05
+            furrowed[:, 22, 0] -= 0.05
+        loss = brow_detail_loss(furrowed, target)
+        self.assertGreater(float(loss.item()), 0.0)
+        loss.backward()
+        self.assertTrue(torch.isfinite(furrowed.grad).all())
 
 
 if __name__ == '__main__':

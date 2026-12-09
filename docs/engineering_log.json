@@ -243,10 +243,19 @@
       "id": "STEP-022",
       "date": "2026-12-09",
       "type": "milestone",
-      "commit": "next",
+      "commit": "d4ffff4",
       "ref": "feat/gnm-encoder-training",
       "summary": "Completed 10-epoch Phase 2 Stage 2 zero-FLAME self-supervised fine-tuning on 9 FEED subjects (7 train / 2 unseen val + 1:1 CelebA+FFHQ replay): val_total 0.08428->0.08180, val_lm 0.00169->0.00139 (-17.8%), val_lip 0.00060->0.00040 (-33.3%), replay_lm 0.00049->0.00039 (-20.4%). Dual-split eval (300 samples each) cut unseen FEED outer/inner lip NME to 0.0410/0.0433 (-48.9%/-45.3% vs Stage 1, beating SMIRK-FLAME 0.0726/0.0715) and beat SMIRK-FLAME on held-out CelebA+FFHQ Face L1 (0.04924), Mouth L1 (0.05077), PSNR (25.35 dB), 11x11 SSIM (0.8403), Inner NME (0.0351), and GPU latency (3.31 ms/img). Archived curated figures in docs/results/stage2_selfsup_feed/.",
       "reason": "Sign off Phase 2 Stage 2 quantitatively and visually before promoting the complete zero-FLAME GNMEncoder to main."
+    },
+    {
+      "id": "STEP-023",
+      "date": "2026-12-09",
+      "type": "feature",
+      "commit": "next",
+      "ref": "feat/gnm-encoder-training",
+      "summary": "Added translation-invariant brow_detail_loss (inner-brow pinch, brow-edge slopes, and relative brow-to-eye tilt) in src/smirk_gnm/losses.py, added --freeze-expression-backbone, --brow-detail-weight, and zero-FLAME expression-cycle consistency (--cycle-weight) in scripts/train_encoder.py, and added parallel 2-GPU ablation configs stage1_teacher_expressive.json and stage2_selfsup_cycle.json with unit tests.",
+      "reason": "Visual audit of test_image1 revealed brow-furrow and extreme-scowl damping starting in Stage 1 (neutral CelebA+FFHQ data + early expression backbone unfreezing) and continuing in Stage 2 (zero brow weights + no cycle consistency)."
     }
   ],
   "bugs": [

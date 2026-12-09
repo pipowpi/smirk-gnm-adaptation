@@ -14,6 +14,8 @@ EYE_LIP_UPPER_IDS = [37, 38, 43, 44, 61, 62, 63]
 EYE_LIP_LOWER_IDS = [41, 40, 47, 46, 67, 66, 65]
 OUTER_LIP_IDS = list(range(48, 60))
 OUTER_LIP_NEXT_IDS = OUTER_LIP_IDS[1:] + OUTER_LIP_IDS[:1]
+BROW_EDGE_START_IDS = [17, 18, 19, 20, 22, 23, 24, 25]
+BROW_EDGE_END_IDS = [18, 19, 20, 21, 23, 24, 25, 26]
 
 
 def masked_l1_loss(pred: Tensor, target: Tensor, mask: Optional[Tensor] = None) -> Tensor:
@@ -71,6 +73,32 @@ def lip_and_eye_detail_loss(pred_ndc: Tensor, target_ndc: Tensor) -> Tensor:
     target_edges = target_ndc[:, OUTER_LIP_NEXT_IDS] - target_ndc[:, OUTER_LIP_IDS]
     edge_loss = (pred_edges - target_edges).square().sum(dim=-1).mean()
     return gap_loss + edge_loss
+
+
+def brow_detail_loss(pred_ndc: Tensor, target_ndc: Tensor) -> Tensor:
+    """Supervise translation-invariant brow furrow, arch slope, and inner-vs-outer brow tilt.
+
+    Every term is a difference between brow landmarks (17..26), making it mathematically
+    invariant to constant vertical brow offset between MediaPipe and FLAME/GNM while
+    penalizing flattened scowls, brow furrows, and asymmetric raises.
+    """
+    pred_pinch = pred_ndc[:, 22] - pred_ndc[:, 21]
+    target_pinch = target_ndc[:, 22] - target_ndc[:, 21]
+    pinch_loss = (pred_pinch - target_pinch).square().sum(dim=-1).mean()
+
+    pred_edges = pred_ndc[:, BROW_EDGE_END_IDS] - pred_ndc[:, BROW_EDGE_START_IDS]
+    target_edges = target_ndc[:, BROW_EDGE_END_IDS] - target_ndc[:, BROW_EDGE_START_IDS]
+    edge_loss = (pred_edges - target_edges).square().sum(dim=-1).mean()
+
+    pred_left_tilt = (pred_ndc[:, 19] - pred_ndc[:, 37]) - (pred_ndc[:, 21] - pred_ndc[:, 39])
+    target_left_tilt = (target_ndc[:, 19] - target_ndc[:, 37]) - (target_ndc[:, 21] - target_ndc[:, 39])
+    pred_right_tilt = (pred_ndc[:, 24] - pred_ndc[:, 44]) - (pred_ndc[:, 22] - pred_ndc[:, 42])
+    target_right_tilt = (target_ndc[:, 24] - target_ndc[:, 44]) - (target_ndc[:, 22] - target_ndc[:, 42])
+    tilt_loss = 0.5 * (
+        (pred_left_tilt - target_left_tilt).square().sum(dim=-1).mean()
+        + (pred_right_tilt - target_right_tilt).square().sum(dim=-1).mean()
+    )
+    return pinch_loss + edge_loss + tilt_loss
 
 
 def build_mouth_roi_mask_batch(
