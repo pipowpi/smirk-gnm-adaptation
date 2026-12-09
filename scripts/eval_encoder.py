@@ -4,22 +4,21 @@ Evaluates one or more trained ``GNMEncoder`` checkpoints on a fixed held-out spl
 (e.g., ``val``) using deterministic sparse-pixel masking and reports:
 - Silhouette IoU (GNM render mask vs. FLAME render mask)
 - Render L1 (GNM vs. FLAME inside union mask)
-- Inner-face 2D landmark NME (51 points, normalized by inter-ocular distance vs. MediaPipe)
-- Reconstruction L1, PSNR (dB), and SSIM (both GNM+Generator and FLAME+Generator vs. RGB input)
-- End-to-end per-image inference latency (ms) on GPU/CPU
+- Inner-face 2D landmark NME + per-region NME (brows, nose, eyes, outer/inner lips) vs. MediaPipe
+- Face Recon L1, Mouth-ROI Recon L1, PSNR (dB), and local 11x11 windowed SSIM
+- Pure GPU model+renderer latency (ms/img) separate from CPU masking
 """
 from __future__ import annotations
 
 import argparse
 import json
-import math
 import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
-import numpy as np
 import torch
+import torch.nn.functional as F
 from torch.utils.data import DataLoader, Subset
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -27,7 +26,7 @@ sys.path.insert(0, str(REPO_ROOT / 'src'))
 
 from smirk_gnm.dataset import FaceCropDataset, build_gnm_masked_input, pixels_to_ndc
 from smirk_gnm.env import git_metadata, resolve_project_paths
-from smirk_gnm.losses import masked_l1_loss
+from smirk_gnm.losses import build_mouth_roi_mask_batch, masked_l1_loss
 from smirk_gnm.runtime import (
     bootstrap_external_repos,
     create_face_hull_mask,
@@ -35,6 +34,14 @@ from smirk_gnm.runtime import (
     load_frozen_smirk_generator,
     load_torch_checkpoint,
     preload_gnm_landmarks_on_device,
+)
+
+LANDMARK_REGIONS: Tuple[Tuple[str, slice], ...] = (
+    ('brows', slice(17, 27)),
+    ('nose', slice(27, 36)),
+    ('eyes', slice(36, 48)),
+    ('outer_lips', slice(48, 60)),
+    ('inner_lips', slice(60, 68)),
 )
 
 
@@ -83,29 +90,33 @@ def compute_batch_psnr(pred: torch.Tensor, target: torch.Tensor) -> float:
     return float(psnr.mean().item())
 
 
-def compute_batch_ssim(pred: torch.Tensor, target: torch.Tensor) -> float:
-    """Compute global windowless SSIM approximation per image for fast GPU evaluation."""
+def compute_batch_ssim(pred: torch.Tensor, target: torch.Tensor, window_size: int = 11) -> float:
+    """Compute local windowed SSIM over ``window_size x window_size`` spatial neighborhoods."""
     c1 = 0.01 ** 2
     c2 = 0.03 ** 2
-    mu_x = pred.mean(dim=(2, 3), keepdim=True)
-    mu_y = target.mean(dim=(2, 3), keepdim=True)
-    var_x = ((pred - mu_x) ** 2).mean(dim=(2, 3), keepdim=True)
-    var_y = ((target - mu_y) ** 2).mean(dim=(2, 3), keepdim=True)
-    cov_xy = ((pred - mu_x) * (target - mu_y)).mean(dim=(2, 3), keepdim=True)
-    ssim_map = ((2 * mu_x * mu_y + c1) * (2 * cov_xy + c2)) / (
-        (mu_x ** 2 + mu_y ** 2 + c1) * (var_x + var_y + c2)
+    pad = window_size // 2
+    mu_x = F.avg_pool2d(pred, kernel_size=window_size, stride=1, padding=pad)
+    mu_y = F.avg_pool2d(target, kernel_size=window_size, stride=1, padding=pad)
+    mu_x2 = mu_x * mu_x
+    mu_y2 = mu_y * mu_y
+    mu_xy = mu_x * mu_y
+    sigma_x2 = (F.avg_pool2d(pred * pred, kernel_size=window_size, stride=1, padding=pad) - mu_x2).clamp_min(0.0)
+    sigma_y2 = (F.avg_pool2d(target * target, kernel_size=window_size, stride=1, padding=pad) - mu_y2).clamp_min(0.0)
+    sigma_xy = F.avg_pool2d(pred * target, kernel_size=window_size, stride=1, padding=pad) - mu_xy
+    ssim_map = ((2.0 * mu_xy + c1) * (2.0 * sigma_xy + c2)) / (
+        (mu_x2 + mu_y2 + c1) * (sigma_x2 + sigma_y2 + c2)
     )
     return float(ssim_map.mean().item())
 
 
-def compute_inner_nme(pred_ndc: torch.Tensor, target_ndc: torch.Tensor) -> float:
-    """Compute inter-ocular Normalized Mean Error (NME) over inner-face landmarks ``17..67``."""
-    left_eye_outer = target_ndc[:, 36]
-    right_eye_outer = target_ndc[:, 45]
-    iod = (left_eye_outer - right_eye_outer).norm(dim=-1).clamp_min(1e-4)
-    per_pt_dist = (pred_ndc[:, 17:68] - target_ndc[:, 17:68]).norm(dim=-1)
-    nme = per_pt_dist.mean(dim=-1) / iod
-    return float(nme.mean().item())
+def compute_region_nmes(pred_ndc: torch.Tensor, target_ndc: torch.Tensor) -> Dict[str, float]:
+    """Compute inter-ocular Normalized Mean Error (NME) overall (17..67) and per facial region."""
+    iod = (target_ndc[:, 36] - target_ndc[:, 45]).norm(dim=-1).clamp_min(1e-4)
+    dists = (pred_ndc - target_ndc).norm(dim=-1)
+    out: Dict[str, float] = {'inner': float((dists[:, 17:68].mean(dim=-1) / iod).mean().item())}
+    for name, slc in LANDMARK_REGIONS:
+        out[name] = float((dists[:, slc].mean(dim=-1) / iod).mean().item())
+    return out
 
 
 def compute_silhouette_iou(mask_a: torch.Tensor, mask_b: torch.Tensor) -> float:
@@ -118,20 +129,34 @@ def compute_silhouette_iou(mask_a: torch.Tensor, mask_b: torch.Tensor) -> float:
 
 
 def format_markdown_table(rows: List[Dict[str, Any]]) -> str:
-    """Render evaluation summary rows as a clean Markdown comparison table."""
+    """Render main evaluation metrics as a clean Markdown comparison table."""
     header = (
-        '| Model | Sil. IoU (vs FLAME) | Render L1 | Inner NME (MP) | '
-        'Face Recon L1 | PSNR (dB) | SSIM | Latency (ms/img) |'
+        '| Model | Sil. IoU | Render L1 | Inner NME | '
+        'Face L1 | Mouth L1 | PSNR (dB) | SSIM (11x11) | GPU ms/img |'
     )
-    sep = '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |'
+    sep = '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |'
     lines = [header, sep]
     for row in rows:
         iou_str = f"{row['silhouette_iou']:.4f}" if row['silhouette_iou'] is not None else '1.0000 (ref)'
         rl1_str = f"{row['render_l1']:.5f}" if row['render_l1'] is not None else '0.00000 (ref)'
         lines.append(
             f"| {row['label']} | {iou_str} | {rl1_str} | {row['inner_nme_mp']:.4f} | "
-            f"{row['recon_face_l1']:.5f} | {row['psnr_db']:.2f} | {row['ssim']:.4f} | "
-            f"{row['latency_ms']:.2f} |"
+            f"{row['recon_face_l1']:.5f} | {row['recon_mouth_l1']:.5f} | "
+            f"{row['psnr_db']:.2f} | {row['ssim']:.4f} | {row['gpu_latency_ms']:.2f} |"
+        )
+    return '\n'.join(lines)
+
+
+def format_region_nme_table(rows: List[Dict[str, Any]]) -> str:
+    """Render per-region MediaPipe NME breakdown to audit anatomical alignment."""
+    header = '| Model | Brows (17..26) | Nose (27..35) | Eyes (36..47) | Outer Lips (48..59) | Inner Lips (60..67) |'
+    sep = '| --- | ---: | ---: | ---: | ---: | ---: |'
+    lines = [header, sep]
+    for row in rows:
+        reg = row['region_nme_mp']
+        lines.append(
+            f"| {row['label']} | {reg['brows']:.4f} | {reg['nose']:.4f} | "
+            f"{reg['eyes']:.4f} | {reg['outer_lips']:.4f} | {reg['inner_lips']:.4f} |"
         )
     return '\n'.join(lines)
 
@@ -199,9 +224,10 @@ def main() -> None:
 
     # Cache FLAME reference renders, masks, and baseline metrics first.
     flame_cache: List[Dict[str, torch.Tensor]] = []
-    flame_metrics = {'nme': 0.0, 'recon_l1': 0.0, 'psnr': 0.0, 'ssim': 0.0}
-    flame_time = 0.0
-    total_images = 0
+    flame_metrics = {'recon_l1': 0.0, 'mouth_l1': 0.0, 'psnr': 0.0, 'ssim': 0.0}
+    flame_nme_accum: Dict[str, float] = {'inner': 0.0, **{name: 0.0 for name, _ in LANDMARK_REGIONS}}
+    flame_gpu_time = 0.0
+    total_timed = 0
 
     with torch.no_grad():
         for step, batch in enumerate(loader):
@@ -216,23 +242,28 @@ def main() -> None:
             flame_params = teacher_encoder(images)
             flame_out = flame(flame_params)
             flame_render = flame_renderer(flame_out['vertices'], flame_params['cam'])['rendered_img']
+            if device.type == 'cuda':
+                torch.cuda.synchronize()
+            if step > 0:
+                flame_gpu_time += time.perf_counter() - t0
+                total_timed += bsz
+
             masked_input = build_gnm_masked_input(
                 images, landmarks_px, flame_render, create_face_hull_mask, masking_module,
                 deterministic_seed=args.seed * 10000 + step,
             )
             flame_recon = generator(torch.cat([flame_render, masked_input], dim=1))
-            if device.type == 'cuda':
-                torch.cuda.synchronize()
-            if step > 0:
-                flame_time += time.perf_counter() - t0
-                total_images += bsz
 
             ndc_xy = images.new_tensor([1.0, -1.0])
             flame_lm_ndc = batch_orth_proj(flame_out['landmarks_fan_3d'], flame_params['cam'])[..., :2] * ndc_xy
             flame_mask = (flame_render.abs().sum(dim=1, keepdim=True) > 0).float()
+            mouth_mask = build_mouth_roi_mask_batch(mp_ndc) * flame_mask
 
-            flame_metrics['nme'] += compute_inner_nme(flame_lm_ndc, mp_ndc) * bsz
+            reg_nmes = compute_region_nmes(flame_lm_ndc, mp_ndc)
+            for key, val in reg_nmes.items():
+                flame_nme_accum[key] += val * bsz
             flame_metrics['recon_l1'] += float(masked_l1_loss(flame_recon, images, flame_mask).item()) * bsz
+            flame_metrics['mouth_l1'] += float(masked_l1_loss(flame_recon, images, mouth_mask).item()) * bsz
             flame_metrics['psnr'] += compute_batch_psnr(flame_recon, images) * bsz
             flame_metrics['ssim'] += compute_batch_ssim(flame_recon, images) * bsz
             flame_cache.append({
@@ -246,11 +277,13 @@ def main() -> None:
         'checkpoint': str(args.smirk_checkpoint.resolve()),
         'silhouette_iou': None,
         'render_l1': None,
-        'inner_nme_mp': flame_metrics['nme'] / n_eval,
+        'inner_nme_mp': flame_nme_accum['inner'] / n_eval,
+        'region_nme_mp': {name: flame_nme_accum[name] / n_eval for name, _ in LANDMARK_REGIONS},
         'recon_face_l1': flame_metrics['recon_l1'] / n_eval,
+        'recon_mouth_l1': flame_metrics['mouth_l1'] / n_eval,
         'psnr_db': flame_metrics['psnr'] / n_eval,
         'ssim': flame_metrics['ssim'] / n_eval,
-        'latency_ms': (flame_time / max(1, total_images)) * 1000.0,
+        'gpu_latency_ms': (flame_gpu_time / max(1, total_timed)) * 1000.0,
     }]
 
     for ckpt_path in args.checkpoints:
@@ -261,8 +294,9 @@ def main() -> None:
         encoder = GNMEncoder(gnm, init_cam, restrict_facial_dims=restrict_facial_dims).to(device).eval()
         encoder.load_state_dict(ckpt.get('encoder_state_dict', ckpt), strict=True)
 
-        accum = {'iou': 0.0, 'render_l1': 0.0, 'nme': 0.0, 'recon_l1': 0.0, 'psnr': 0.0, 'ssim': 0.0}
-        gnm_time = 0.0
+        accum = {'iou': 0.0, 'render_l1': 0.0, 'recon_l1': 0.0, 'mouth_l1': 0.0, 'psnr': 0.0, 'ssim': 0.0}
+        nme_accum: Dict[str, float] = {'inner': 0.0, **{name: 0.0 for name, _ in LANDMARK_REGIONS}}
+        gnm_gpu_time = 0.0
         timed_imgs = 0
 
         with torch.no_grad():
@@ -281,26 +315,31 @@ def main() -> None:
                 gnm_out = gnm_renderer(verts, params['camera'], landmarks=lm_3d)
                 gnm_render = gnm_out['rendered_img']
                 gnm_lm_ndc = gnm_out['landmarks']
+                if device.type == 'cuda':
+                    torch.cuda.synchronize()
+                if step > 0:
+                    gnm_gpu_time += time.perf_counter() - t0
+                    timed_imgs += bsz
+
                 masked_input = build_gnm_masked_input(
                     images, landmarks_px, gnm_render, create_face_hull_mask, masking_module,
                     deterministic_seed=args.seed * 10000 + step,
                 )
                 gnm_recon = generator(torch.cat([gnm_render, masked_input], dim=1))
-                if device.type == 'cuda':
-                    torch.cuda.synchronize()
-                if step > 0:
-                    gnm_time += time.perf_counter() - t0
-                    timed_imgs += bsz
 
                 gnm_mask = (gnm_render.abs().sum(dim=1, keepdim=True) > 0).float()
+                mouth_mask = build_mouth_roi_mask_batch(mp_ndc) * gnm_mask
                 ref_render = flame_cache[step]['render'].to(device)
                 ref_mask = flame_cache[step]['mask'].to(device)
                 union_mask = ((gnm_mask > 0) | (ref_mask > 0)).float()
 
+                reg_nmes = compute_region_nmes(gnm_lm_ndc, mp_ndc)
+                for key, val in reg_nmes.items():
+                    nme_accum[key] += val * bsz
                 accum['iou'] += compute_silhouette_iou(gnm_mask, ref_mask) * bsz
                 accum['render_l1'] += float(masked_l1_loss(gnm_render, ref_render, union_mask).item()) * bsz
-                accum['nme'] += compute_inner_nme(gnm_lm_ndc, mp_ndc) * bsz
                 accum['recon_l1'] += float(masked_l1_loss(gnm_recon, images, gnm_mask).item()) * bsz
+                accum['mouth_l1'] += float(masked_l1_loss(gnm_recon, images, mouth_mask).item()) * bsz
                 accum['psnr'] += compute_batch_psnr(gnm_recon, images) * bsz
                 accum['ssim'] += compute_batch_ssim(gnm_recon, images) * bsz
 
@@ -312,15 +351,17 @@ def main() -> None:
             'stage': ckpt.get('stage'),
             'silhouette_iou': accum['iou'] / n_eval,
             'render_l1': accum['render_l1'] / n_eval,
-            'inner_nme_mp': accum['nme'] / n_eval,
+            'inner_nme_mp': nme_accum['inner'] / n_eval,
+            'region_nme_mp': {name: nme_accum[name] / n_eval for name, _ in LANDMARK_REGIONS},
             'recon_face_l1': accum['recon_l1'] / n_eval,
+            'recon_mouth_l1': accum['mouth_l1'] / n_eval,
             'psnr_db': accum['psnr'] / n_eval,
             'ssim': accum['ssim'] / n_eval,
-            'latency_ms': (gnm_time / max(1, timed_imgs)) * 1000.0,
+            'gpu_latency_ms': (gnm_gpu_time / max(1, timed_imgs)) * 1000.0,
         })
 
-    table = format_markdown_table(results)
-    print('\n' + table + '\n', flush=True)
+    print('\n' + format_markdown_table(results) + '\n', flush=True)
+    print('Per-Region MediaPipe NME Breakdown:\n' + format_region_nme_table(results) + '\n', flush=True)
 
     if args.out_json is not None:
         args.out_json.parent.mkdir(parents=True, exist_ok=True)

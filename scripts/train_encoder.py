@@ -423,6 +423,13 @@ def main() -> None:
     val_loader = DataLoader(
         val_dataset, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers, pin_memory=(device.type == 'cuda')
     )
+    replay_val_loader = None
+    if replay_dir is not None:
+        replay_val_full = FaceCropDataset(replay_dir, split='val', augment=False)
+        replay_val_sub = Subset(replay_val_full, list(range(min(200, len(replay_val_full)))))
+        replay_val_loader = DataLoader(
+            replay_val_sub, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers, pin_memory=(device.type == 'cuda')
+        )
     landmark_weights = default_landmark_weights(68, device)
     inner_lm_weights = inner_face_landmark_weights(68, device)
 
@@ -555,6 +562,40 @@ def main() -> None:
                 val_steps += 1
 
         val_avg = {key: val / max(1, val_steps) for key, val in val_accum.items()}
+        replay_val_avg: Optional[Dict[str, float]] = None
+        if replay_val_loader is not None:
+            rep_accum: Dict[str, float] = {}
+            rep_steps = 0
+            with torch.no_grad():
+                for batch in replay_val_loader:
+                    _, batch_metrics, _ = compute_batch_losses(
+                        args.stage,
+                        batch,
+                        encoder,
+                        gnm,
+                        gnm_renderer,
+                        generator,
+                        landmark_type,
+                        landmark_weights,
+                        inner_lm_weights,
+                        create_mask,
+                        masking_module,
+                        device,
+                        perceptual_loss_fn=perceptual_loss_fn,
+                        perceptual_weight=args.perceptual_weight,
+                        selfsup_lm_weight=args.selfsup_lm_weight,
+                        selfsup_lip_weight=args.selfsup_lip_weight,
+                        mask_seed=args.seed * 20000 + rep_steps,
+                        teacher_encoder=teacher_encoder,
+                        flame=flame,
+                        flame_renderer=flame_renderer,
+                        batch_orth_proj_fn=batch_orth_proj,
+                    )
+                    for key, val in batch_metrics.items():
+                        rep_accum[key] = rep_accum.get(key, 0.0) + val
+                    rep_steps += 1
+            replay_val_avg = {key: val / max(1, rep_steps) for key, val in rep_accum.items()}
+
         if first_visuals is not None:
             save_validation_grid(
                 output_dir / f'val_epoch_{epoch:04d}.png',
@@ -572,13 +613,14 @@ def main() -> None:
             'initial_camera': initial_camera.detach().cpu(),
             'encoder_state_dict': encoder.state_dict(),
             'val_metrics': val_avg,
+            'replay_val_metrics': replay_val_avg,
         }
         torch.save(ckpt_payload, output_dir / 'latest.pt')
         if val_avg['total'] < best_val_loss:
             best_val_loss = val_avg['total']
             torch.save(ckpt_payload, output_dir / 'best.pt')
 
-        record = {
+        record: Dict[str, Any] = {
             'epoch': epoch,
             'backbones_unfrozen': backbones_unfrozen,
             'lr_mult': lr_mult,
@@ -586,12 +628,22 @@ def main() -> None:
             'train': train_avg,
             'val': val_avg,
         }
+        if replay_val_avg is not None:
+            record['replay_val'] = replay_val_avg
         with metrics_file.open('a') as handle:
             handle.write(json.dumps(record) + '\n')
+        extra = ''
+        if args.stage == 'selfsup':
+            extra = (
+                f' val_lm={val_avg["lm_mse"]:.5f} val_lip={val_avg["lip_detail"]:.5f}'
+                f' val_perc={val_avg["perceptual"]:.4f}'
+            )
+        if replay_val_avg is not None:
+            extra += f' replay_recon={replay_val_avg["recon_l1"]:.5f} replay_lm={replay_val_avg["lm_mse"]:.5f}'
         print(
             f'Epoch {epoch}/{args.epochs} (backbones={"on" if backbones_unfrozen else "frozen"}, '
             f'lr_mult={lr_mult:.3f}) train_total={train_avg["total"]:.5f} '
-            f'val_total={val_avg["total"]:.5f} val_recon={val_avg["recon_l1"]:.5f} '
+            f'val_total={val_avg["total"]:.5f} val_recon={val_avg["recon_l1"]:.5f}{extra} '
             f'({record["seconds"]:.1f}s)',
             flush=True,
         )

@@ -198,10 +198,19 @@
       "id": "STEP-017",
       "date": "2026-12-09",
       "type": "milestone",
-      "commit": "next",
+      "commit": "ee0019b",
       "ref": "feat/gnm-encoder-training",
       "summary": "Signed off Phase 2 Stage 1 quantitatively via make eval (300 held-out celeba_ffhq_20k_v1 val images, 27/27 unit tests passing): stage1_teacher_celeba_ffhq_20k achieved 0.9632 silhouette IoU, 0.02956 render L1 (-30.2% vs 5k_v2), 0.0445 MediaPipe inner-face NME (vs SMIRK-FLAME 0.0438), 0.04943 face recon L1, 25.32 dB PSNR, 0.9670 SSIM, and 7.54 ms/img latency (-11.7% vs SMIRK-FLAME 8.54 ms/img).",
       "reason": "Establish a verified quantitative Phase 2 Stage 1 baseline against SMIRK-FLAME before entering Stage 2 zero-FLAME self-supervised expressive fine-tuning."
+    },
+    {
+      "id": "STEP-018",
+      "date": "2026-12-09",
+      "type": "fix",
+      "commit": "next",
+      "ref": "feat/gnm-encoder-training",
+      "summary": "Upgraded scripts/eval_encoder.py with local 11x11 windowed SSIM, mouth-ROI Recon L1, per-region MediaPipe NME breakdown (brows/nose/eyes/outer_lips/inner_lips), and isolated GPU latency; added replay validation monitoring and Stage 2 loss breakdown logging in scripts/train_encoder.py; made scripts/demo_gnm.py sparse masking deterministic.",
+      "reason": "Fix global SSIM inflation and background-diluted metrics in eval_encoder.py, enable empirical audit of MediaPipe-to-68 per-region alignment, and detect in-the-wild drift during Stage 2 FEED training."
     }
   ],
   "bugs": [
@@ -321,6 +330,15 @@
       "fix": "Added deterministic_seed support to build_gnm_masked_input() for val/eval and switched train_encoder.py to a persistent Adam optimizer with add_param_group() and cosine LR decay.",
       "commit": "80b74db",
       "regression_test": "tests/test_runtime_and_imports.py"
+    },
+    {
+      "id": "BUG-014",
+      "date": "2026-12-09",
+      "symptom": "eval_encoder.py reported inflated SSIM (~0.967) and included CPU cv2.convexHull masking inside the GPU latency timer.",
+      "root_cause": "compute_batch_ssim() used global image mean/variance instead of local 11x11 windowed pooling, and latency timing wrapped build_gnm_masked_input().",
+      "fix": "Replaced global SSIM with 11x11 F.avg_pool2d local SSIM, added mouth-ROI L1 and per-region NME, and isolated GPU model+renderer timing in scripts/eval_encoder.py.",
+      "commit": "next",
+      "regression_test": "make eval GPU=0"
     }
   ]
 }

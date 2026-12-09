@@ -200,7 +200,8 @@ def main() -> None:
 
         if generator is not None:
             masked_input = build_gnm_masked_input(
-                image_tensor, lm_tensor, rendered, create_mask, masking_module
+                image_tensor, lm_tensor, rendered, create_mask, masking_module,
+                deterministic_seed=42,
             )
             reconstructed = generator(torch.cat([rendered, masked_input], dim=1))
             recon_bgr = tensor_to_bgr(reconstructed)
