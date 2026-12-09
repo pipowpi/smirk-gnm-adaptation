@@ -276,6 +276,15 @@
       "fix": "Added preload_gnm_landmarks_on_device() in smirk_gnm/runtime.py to cache landmark indices and weights on target device before forward passes without editing gnm_source.",
       "commit": "d0121b6",
       "regression_test": "scripts/train_encoder.py --stage teacher"
+    },
+    {
+      "id": "BUG-012",
+      "date": "2026-12-09",
+      "symptom": "Missing package \"datasets\" when running make prep-celeba-ffhq even though Hugging Face datasets was installed in smirk-gnm.",
+      "root_cause": "Makefile RUN_ENV put SMIRK_REPO on PYTHONPATH before site-packages, so upstream SMIRK's top-level datasets/ directory shadowed Hugging Face datasets and caused ImportError on load_dataset.",
+      "fix": "Scoped download_celeba.py PYTHONPATH to src only in Makefile prep targets and stripped SMIRK datasets/ shadowing entries in scripts/download_celeba.py while surfacing the real ImportError.",
+      "commit": "next",
+      "regression_test": "make prep-celeba-ffhq"
     }
   ]
 }

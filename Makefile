@@ -17,15 +17,15 @@ test:
 	@$(RUN_ENV) && $(PYTHON) -m unittest discover -s tests -v
 
 prep-celeba:
-	@$(RUN_ENV) && \
-	$(PYTHON) scripts/download_celeba.py --output-dir "$$DATA_ROOT/raw/celeba_5k" --max-images 5000 && \
-	$(PYTHON) scripts/prepare_dataset.py --input-dir "$$DATA_ROOT/raw/celeba_5k" --output-dir "$$DATA_ROOT/processed/celeba_5k_v1" --max-images 5000 --val-ratio 0.1 --seed 42
+	@set -a && [ -f .env ] && . ./.env && set +a && export TMPDIR=/tmp && \
+	PYTHONPATH="$$PWD/src" $(PYTHON) scripts/download_celeba.py --output-dir "$$DATA_ROOT/raw/celeba_5k" --max-images 5000 && \
+	$(RUN_ENV) && $(PYTHON) scripts/prepare_dataset.py --input-dir "$$DATA_ROOT/raw/celeba_5k" --output-dir "$$DATA_ROOT/processed/celeba_5k_v1" --max-images 5000 --val-ratio 0.1 --seed 42
 
 prep-celeba-ffhq:
-	@$(RUN_ENV) && \
-	$(PYTHON) scripts/download_celeba.py --dataset-id flwrlabs/celeba --output-dir "$$DATA_ROOT/raw/celeba_ffhq_20k/celeba" --max-images 10000 && \
-	$(PYTHON) scripts/download_celeba.py --dataset-id merkol/ffhq-256 --output-dir "$$DATA_ROOT/raw/celeba_ffhq_20k/ffhq" --max-images 10000 && \
-	$(PYTHON) scripts/prepare_dataset.py --input-dir "$$DATA_ROOT/raw/celeba_ffhq_20k" --output-dir "$$DATA_ROOT/processed/celeba_ffhq_20k_v1" --max-images 20000 --val-ratio 0.1 --seed 42
+	@set -a && [ -f .env ] && . ./.env && set +a && export TMPDIR=/tmp && \
+	PYTHONPATH="$$PWD/src" $(PYTHON) scripts/download_celeba.py --dataset-id flwrlabs/celeba --output-dir "$$DATA_ROOT/raw/celeba_ffhq_20k/celeba" --max-images 10000 && \
+	PYTHONPATH="$$PWD/src" $(PYTHON) scripts/download_celeba.py --dataset-id merkol/ffhq-256 --output-dir "$$DATA_ROOT/raw/celeba_ffhq_20k/ffhq" --max-images 10000 && \
+	$(RUN_ENV) && $(PYTHON) scripts/prepare_dataset.py --input-dir "$$DATA_ROOT/raw/celeba_ffhq_20k" --output-dir "$$DATA_ROOT/processed/celeba_ffhq_20k_v1" --max-images 20000 --val-ratio 0.1 --seed 42
 
 stage1:
 	@$(RUN_ENV) && \

@@ -33,10 +33,14 @@ def main() -> None:
     if args.max_images <= 0:
         raise ValueError(f'--max-images must be positive, got {args.max_images}')
 
+    # Prevent upstream SMIRK's top-level datasets/ folder from shadowing Hugging Face datasets.
+    sys.path = [p for p in sys.path if not (Path(p) / 'datasets' / 'base_dataset.py').is_file()]
     try:
         from datasets import load_dataset
     except ImportError as exc:
-        raise SystemExit('Missing package "datasets". Install it with: pip install datasets') from exc
+        raise SystemExit(
+            f'Failed to import Hugging Face "datasets" ({exc}). Install it with: pip install datasets'
+        ) from exc
 
     output_dir = args.output_dir.resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
