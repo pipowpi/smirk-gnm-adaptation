@@ -32,7 +32,12 @@ from torch.utils.data import ConcatDataset, DataLoader, Dataset, Subset
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / 'src'))
 
-from smirk_gnm.dataset import FaceCropDataset, build_gnm_masked_input, pixels_to_ndc
+from smirk_gnm.dataset import (
+    FaceCropDataset,
+    build_gnm_masked_input,
+    build_gnm_transferred_masked_input,
+    pixels_to_ndc,
+)
 from smirk_gnm.env import git_metadata, resolve_project_paths
 from smirk_gnm.losses import (
     VGGPerceptualLoss,
@@ -74,6 +79,9 @@ def parse_args() -> argparse.Namespace:
     )
     default_out_dir = (defaults['output_root'] / cfg['run_name']) if 'run_name' in cfg else None
     default_resume = (defaults['output_root'] / cfg['resume_rel']) if 'resume_rel' in cfg else None
+    default_cycle_bank = (
+        (defaults['output_root'] / cfg['cycle_bank_rel']) if 'cycle_bank_rel' in cfg else None
+    )
     default_stage = cfg.get('stage')
     default_perceptual = cfg.get('perceptual_weight', 0.15 if default_stage == 'selfsup' else 0.0)
     default_anchor = cfg.get('stage1_anchor_weight', 0.05 if default_stage == 'selfsup' else 0.0)
@@ -106,6 +114,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--selfsup-lip-weight', type=float, default=cfg.get('selfsup_lip_weight', 3.0), help='Weight for MediaPipe lip/eye detail loss in Stage 2')
     parser.add_argument('--brow-detail-weight', type=float, default=cfg.get('brow_detail_weight', 0.0), help='Weight for translation-invariant brow furrow/tilt detail loss')
     parser.add_argument('--cycle-weight', type=float, default=cfg.get('cycle_weight', 0.0), help='Weight for zero-FLAME expression-cycle consistency in Stage 2')
+    parser.add_argument('--cycle-bank', type=Path, default=default_cycle_bank, help='Optional fixed GNM expression template bank (.pt) from build_expression_bank.py')
     parser.add_argument('--stage1-anchor-weight', type=float, default=default_anchor, help='Weight for zero-FLAME Stage 1 identity/camera anchor MSE in Stage 2')
     parser.add_argument('--full-dims', action='store_true', default=cfg.get('full_dims', False), help='Predict all 253/383 GNM dims instead of 170/350 facial subspace')
     parser.add_argument('--device', choices=['cuda', 'cpu'], default=cfg.get('device', 'cuda'))
@@ -215,6 +224,7 @@ def compute_batch_losses(
     selfsup_lip_weight: float = 3.0,
     brow_detail_weight: float = 0.0,
     cycle_weight: float = 0.0,
+    cycle_bank: Optional[torch.Tensor] = None,
     anchor_encoder: Optional[torch.nn.Module] = None,
     stage1_anchor_weight: float = 0.0,
     mask_seed: Optional[int] = None,
@@ -317,22 +327,41 @@ def compute_batch_losses(
     lm_mse = landmark_reprojection_mse(gnm_lm_ndc, mp_lm_ndc, inner_lm_weights)
     lip_detail = lip_and_eye_detail_loss(gnm_lm_ndc, mp_lm_ndc)
     brow_detail = brow_detail_loss(gnm_lm_ndc, mp_lm_ndc)
+    anchor_params = None
     anchor_loss = images.new_zeros(())
-    if anchor_encoder is not None and stage1_anchor_weight > 0.0:
+    if anchor_encoder is not None and (stage1_anchor_weight > 0.0 or (cycle_weight > 0.0 and cycle_bank is None)):
         with torch.no_grad():
             anchor_params = anchor_encoder(images)
-        anchor_loss = (
-            (params['identity'] - anchor_params['identity']).square().mean()
-            + (params['camera'] - anchor_params['camera']).square().mean()
-        )
+        if stage1_anchor_weight > 0.0:
+            anchor_loss = (
+                (params['identity'] - anchor_params['identity']).square().mean()
+                + (params['camera'] - anchor_params['camera']).square().mean()
+            )
 
     cycle_loss = images.new_zeros(())
-    if cycle_weight > 0.0 and images.shape[0] > 1:
+    if cycle_weight > 0.0 and (cycle_bank is not None or images.shape[0] > 1):
         with torch.no_grad():
-            expr_target = torch.roll(params['expression'].detach(), shifts=1, dims=0)
+            if cycle_bank is not None:
+                if mask_seed is not None:
+                    bank_gen = torch.Generator(device=device)
+                    bank_gen.manual_seed(int(mask_seed) + 17)
+                    bank_idx = torch.randint(0, cycle_bank.shape[0], (images.shape[0],), device=device, generator=bank_gen)
+                else:
+                    bank_idx = torch.randint(0, cycle_bank.shape[0], (images.shape[0],), device=device)
+                expr_target = cycle_bank[bank_idx].clone()
+            elif anchor_params is not None:
+                # Use frozen Stage 1 anchor expressions so the live encoder cannot shrink cycle targets.
+                expr_target = torch.roll(anchor_params['expression'], shifts=1, dims=0)
+            else:
+                expr_target = torch.roll(params['expression'].detach(), shifts=1, dims=0)
+
             if mask_seed is None:
                 scale_jitter = torch.empty((images.shape[0], 1), device=device).uniform_(0.85, 1.25)
                 expr_target = expr_target * scale_jitter
+                # 10% zero-expression templates (as in SMIRK) prevent over-biasing toward extremes.
+                zero_mask = (torch.rand((images.shape[0], 1), device=device) < 0.10).float()
+                expr_target = expr_target * (1.0 - zero_mask)
+
             cycled_inputs = {
                 'identity': params['identity'].detach(),
                 'expression': expr_target,
@@ -340,11 +369,16 @@ def compute_batch_losses(
                 'translation': params['translation'].detach(),
             }
             cycled_verts, _ = gnm.vertices_and_landmarks(landmark_type, **cycled_inputs)
-            cycled_render = gnm_renderer(cycled_verts, params['camera'].detach())['rendered_img']
-            cycled_masked = build_gnm_masked_input(
+            cycled_out = gnm_renderer(cycled_verts, params['camera'].detach())
+            cycled_render = cycled_out['rendered_img']
+            src_face_verts = gnm_out['transformed_vertices'].detach()[:, gnm_renderer.vertex_ids]
+            dst_face_verts = cycled_out['transformed_vertices'][:, gnm_renderer.vertex_ids]
+            cycled_masked = build_gnm_transferred_masked_input(
                 images,
                 landmarks_px,
                 cycled_render,
+                src_face_verts,
+                dst_face_verts,
                 create_mask_fn,
                 masking_module,
                 deterministic_seed=mask_seed,
@@ -435,10 +469,21 @@ def main() -> None:
         print(f'Initialized GNMEncoder backbones from SMIRK checkpoint: {loaded}', flush=True)
 
     anchor_encoder: Optional[torch.nn.Module] = None
-    if args.stage == 'selfsup' and args.stage1_anchor_weight > 0.0:
+    if args.stage == 'selfsup' and (args.stage1_anchor_weight > 0.0 or (args.cycle_weight > 0.0 and args.cycle_bank is None)):
         anchor_encoder = copy.deepcopy(encoder).to(device).eval()
         for param in anchor_encoder.parameters():
             param.requires_grad_(False)
+
+    cycle_bank: Optional[torch.Tensor] = None
+    if args.stage == 'selfsup' and args.cycle_weight > 0.0 and args.cycle_bank is not None:
+        bank_payload = load_torch_checkpoint(args.cycle_bank.resolve())
+        bank_tensor = bank_payload['expressions'] if isinstance(bank_payload, dict) else bank_payload
+        if bank_tensor.ndim != 2 or bank_tensor.shape[1] != gnm.expression_dim:
+            raise ValueError(
+                f'Invalid cycle bank shape {tuple(bank_tensor.shape)}, expected (N, {gnm.expression_dim})'
+            )
+        cycle_bank = bank_tensor.to(device=device, dtype=torch.float32)
+        print(f'Loaded {cycle_bank.shape[0]} fixed expression templates from {args.cycle_bank}', flush=True)
 
     teacher_encoder = None
     flame = None
@@ -518,6 +563,7 @@ def main() -> None:
         'selfsup_lip_weight': args.selfsup_lip_weight,
         'brow_detail_weight': args.brow_detail_weight,
         'cycle_weight': args.cycle_weight,
+        'cycle_bank': str(args.cycle_bank.resolve()) if (args.cycle_bank is not None and args.cycle_weight > 0.0) else None,
         'stage1_anchor_weight': args.stage1_anchor_weight,
         'train_samples': len(train_dataset),
         'replay_samples': replay_samples,
@@ -591,6 +637,7 @@ def main() -> None:
                 selfsup_lip_weight=args.selfsup_lip_weight,
                 brow_detail_weight=args.brow_detail_weight,
                 cycle_weight=args.cycle_weight,
+                cycle_bank=cycle_bank,
                 anchor_encoder=anchor_encoder,
                 stage1_anchor_weight=args.stage1_anchor_weight,
                 mask_seed=None,
@@ -635,6 +682,7 @@ def main() -> None:
                     selfsup_lip_weight=args.selfsup_lip_weight,
                     brow_detail_weight=args.brow_detail_weight,
                     cycle_weight=args.cycle_weight,
+                    cycle_bank=cycle_bank,
                     anchor_encoder=anchor_encoder,
                     stage1_anchor_weight=args.stage1_anchor_weight,
                     mask_seed=args.seed * 10000 + val_steps,
@@ -675,6 +723,7 @@ def main() -> None:
                         selfsup_lip_weight=args.selfsup_lip_weight,
                         brow_detail_weight=args.brow_detail_weight,
                         cycle_weight=args.cycle_weight,
+                        cycle_bank=cycle_bank,
                         anchor_encoder=anchor_encoder,
                         stage1_anchor_weight=args.stage1_anchor_weight,
                         mask_seed=args.seed * 20000 + rep_steps,

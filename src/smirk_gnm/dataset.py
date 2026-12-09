@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from PIL import Image
 from torch import Tensor
 from torch.utils.data import Dataset
@@ -170,3 +171,96 @@ def build_gnm_masked_input(
     point_mask = (rand_vals < sparse_point_ratio).float() * render_mask
 
     return masking_module.masking(images, hull_mask, images * point_mask, 10, rendered_mask=render_mask)
+
+
+def transfer_sparse_face_pixels(
+    images: Tensor,
+    src_verts_ndc: Tensor,
+    dst_verts_ndc: Tensor,
+    target_render_mask: Tensor,
+    num_points: int = 250,
+    deterministic_seed: Optional[int] = None,
+) -> Tensor:
+    """Warp sparse RGB appearance hints from source GNM vertices to deformed target vertices.
+
+    Implements SMIRK-style vertex pixel transfer directly on GNM's ``hockey_mask``
+    vertices (zero FLAME dependency) so expression-swapped cycle passes move skin,
+    lip, and brow hint pixels with the deformed geometry instead of leaving stale
+    pixels inside a newly opened mouth or furrowed brow.
+    """
+    batch_size, channels, height, width = images.shape
+    num_verts = src_verts_ndc.shape[1]
+    sample_count = min(max(1, int(num_points)), num_verts)
+    device = images.device
+
+    if deterministic_seed is not None:
+        gen = torch.Generator(device=device)
+        gen.manual_seed(int(deterministic_seed))
+        vert_idx = torch.randint(0, num_verts, (batch_size, sample_count), device=device, generator=gen)
+    else:
+        vert_idx = torch.randint(0, num_verts, (batch_size, sample_count), device=device)
+
+    gather_idx = vert_idx.unsqueeze(-1).expand(-1, -1, 2)
+    src_xy = torch.gather(src_verts_ndc[..., :2], 1, gather_idx)
+    dst_xy = torch.gather(dst_verts_ndc[..., :2], 1, gather_idx)
+
+    # Reject vertices projected outside the [-1, 1] image frame in either pose/expression.
+    valid = (
+        (src_xy[..., 0] >= -1.0) & (src_xy[..., 0] <= 1.0)
+        & (src_xy[..., 1] >= -1.0) & (src_xy[..., 1] <= 1.0)
+        & (dst_xy[..., 0] >= -1.0) & (dst_xy[..., 0] <= 1.0)
+        & (dst_xy[..., 1] >= -1.0) & (dst_xy[..., 1] <= 1.0)
+    )
+
+    # Sample source RGB at src_xy via bilinear grid_sample: (B, C, M, 1) -> (B, C, M).
+    sampled_rgb = F.grid_sample(
+        images,
+        src_xy.unsqueeze(2),
+        mode='bilinear',
+        padding_mode='border',
+        align_corners=False,
+    ).squeeze(-1)
+    sampled_rgb = sampled_rgb * valid.unsqueeze(1).to(sampled_rgb.dtype)
+
+    dst_x = ((dst_xy[..., 0] + 1.0) * 0.5 * width).floor().long().clamp(0, width - 1)
+    dst_y = ((dst_xy[..., 1] + 1.0) * 0.5 * height).floor().long().clamp(0, height - 1)
+    flat_dst = dst_y * width + dst_x
+
+    canvas = images.new_zeros((batch_size, channels, height * width))
+    canvas.scatter_(2, flat_dst.unsqueeze(1).expand(-1, channels, -1), sampled_rgb)
+    return canvas.view(batch_size, channels, height, width) * target_render_mask
+
+
+def build_gnm_transferred_masked_input(
+    images: Tensor,
+    landmarks_px: Tensor,
+    rendered_target: Tensor,
+    src_verts_ndc: Tensor,
+    dst_verts_ndc: Tensor,
+    create_mask_fn: Any,
+    masking_module: Any,
+    num_points: int = 250,
+    deterministic_seed: Optional[int] = None,
+) -> Tensor:
+    """Build SMIRK translator's masked input for an expression-swapped cycle pass using pixel transfer."""
+    batch_size, _, height, width = images.shape
+    device = images.device
+
+    hulls = []
+    for idx in range(batch_size):
+        lm_np = landmarks_px[idx].detach().cpu().numpy()
+        hulls.append(torch.from_numpy(create_mask_fn(lm_np, (height, width))).float())
+    hull_mask = torch.stack(hulls, dim=0).unsqueeze(1).to(device)
+
+    target_render_mask = (rendered_target.detach().abs().sum(dim=1, keepdim=True) > 0).float()
+    transferred_points = transfer_sparse_face_pixels(
+        images,
+        src_verts_ndc,
+        dst_verts_ndc,
+        target_render_mask,
+        num_points=num_points,
+        deterministic_seed=deterministic_seed,
+    )
+    return masking_module.masking(
+        images, hull_mask, transferred_points, 10, rendered_mask=target_render_mask
+    )

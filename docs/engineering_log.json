@@ -265,6 +265,15 @@
       "ref": "feat/gnm-encoder-training",
       "summary": "Completed 10-epoch Stage 2 ablation stage2_selfsup_cycle (GPU 1, brow_detail_weight=4.0, cycle_weight=0.05, resuming stage1_teacher_celeba_ffhq_20k/best.pt): Ep 1 train_total=0.31260 val_total=0.78861 val_recon=0.06461 val_lm=0.00306 val_lip=0.00176 val_brow=0.00453 val_cyc=12.75341 val_perc=0.3460 val_anc=0.00165 replay_recon=0.07446 replay_lm=0.00148 (369.8s) -> Ep 10 train_total=0.17941 val_total=0.18938 val_recon=0.05578 val_lm=0.00214 val_lip=0.00092 val_brow=0.00213 val_cyc=1.49354 val_perc=0.3033 val_anc=0.00103 replay_recon=0.06809 replay_lm=0.00069 (371.5s). Regressed vs stage2_selfsup_feed (val_recon 0.05578 vs 0.04468, val_lm 0.00214 vs 0.00139, val_lip 0.00092 vs 0.00040) due to cycle loss scale mismatch and self-rolled expression amplitude collapse (see BUG-016).",
       "reason": "Record negative ablation result and diagnose why uncalibrated self-rolled expression cycle MSE degraded landmark and reconstruction accuracy."
+    },
+    {
+      "id": "STEP-025",
+      "date": "2026-12-09",
+      "type": "feature",
+      "commit": "next",
+      "ref": "feat/gnm-encoder-training",
+      "summary": "Implemented SMIRK-style GNM vertex pixel transfer (transfer_sparse_face_pixels and build_gnm_transferred_masked_input in src/smirk_gnm/dataset.py), fixed FEED expression template bank builder (scripts/build_expression_bank.py), fixed-bank + frozen-anchor cycle consistency in scripts/train_encoder.py (--cycle-bank), calibrated config configs/experiments/stage2_selfsup_smirk_cycle.json (cycle_weight=0.002, 8k CelebA+FFHQ replay), and unit tests (tests/test_pixel_transfer.py).",
+      "reason": "Fix BUG-016 self-rolled cycle collapse and ghosting artifacts by sampling fixed extreme FEED expression templates (with 10% zero-expression templates and frozen-anchor fallback), warping sparse hint pixels across deformed GNM vertices, and calibrating cycle_weight to 0.002."
     }
   ],
   "bugs": [
@@ -408,9 +417,9 @@
       "date": "2026-12-09",
       "symptom": "stage2_selfsup_cycle degraded val_recon (0.04468->0.05578), val_lm (0.00139->0.00214), and val_lip (0.00040->0.00092) compared to stage2_selfsup_feed while val_cyc collapsed from 12.75341 to 1.49354.",
       "root_cause": "Raw MSE across 350 GNM expression dims started at 12.75, so cycle_weight=0.05 contributed 0.638 (over 10x larger than val_recon). Because expr_target was rolled from the encoder own detached predictions without vertex pixel transfer, the dominant cycle loss rewarded shrinking expression vector norms globally to reduce MSE.",
-      "fix": "Logged and isolated; future cycle runs should either use a fixed FEED expression template bank with vertex pixel transfer and ~20x smaller weight (~0.002) or test brow_detail_weight cleanly with cycle_weight=0.0 first.",
-      "commit": "open",
-      "regression_test": "stage2_selfsup_cycle ablation log"
+      "fix": "Implemented fixed FEED expression template bank (--cycle-bank via scripts/build_expression_bank.py) with frozen anchor_encoder fallback, GNM vertex pixel transfer (transfer_sparse_face_pixels), 10% zero-expression templates, and calibrated cycle_weight=0.002 in stage2_selfsup_smirk_cycle.json.",
+      "commit": "next",
+      "regression_test": "tests/test_pixel_transfer.py"
     }
   ]
 }
