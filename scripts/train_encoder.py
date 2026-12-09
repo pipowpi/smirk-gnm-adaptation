@@ -15,6 +15,7 @@ Stage 2 (``--stage selfsup``):
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import math
@@ -74,6 +75,7 @@ def parse_args() -> argparse.Namespace:
     default_resume = (defaults['output_root'] / cfg['resume_rel']) if 'resume_rel' in cfg else None
     default_stage = cfg.get('stage')
     default_perceptual = cfg.get('perceptual_weight', 0.15 if default_stage == 'selfsup' else 0.0)
+    default_anchor = cfg.get('stage1_anchor_weight', 0.05 if default_stage == 'selfsup' else 0.0)
 
     parser = argparse.ArgumentParser(description=__doc__, parents=[pre])
     parser.add_argument('--stage', choices=['teacher', 'selfsup'], default=default_stage, required=(default_stage is None))
@@ -95,10 +97,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--lr-schedule', choices=['cosine', 'constant'], default=cfg.get('lr_schedule', 'cosine'))
     parser.add_argument('--min-lr-ratio', type=float, default=cfg.get('min_lr_ratio', 0.1))
     parser.add_argument('--freeze-backbone-epochs', type=int, default=cfg.get('freeze_backbone_epochs', 2))
+    parser.add_argument('--freeze-shape', action='store_true', default=cfg.get('freeze_shape', False), help='Keep shape_encoder (backbone and head) frozen to prevent identity-expression entanglement')
     parser.add_argument('--augment', action='store_true', default=cfg.get('augment', False), help='Enable horizontal flip and mild color jitter on train split')
     parser.add_argument('--perceptual-weight', type=float, default=default_perceptual, help='Weight for frozen VGG16 perceptual loss on gnm_recon (Stage 2 default 0.15)')
     parser.add_argument('--selfsup-lm-weight', type=float, default=cfg.get('selfsup_lm_weight', 2.0), help='Weight for MediaPipe inner-face 2D landmark MSE in Stage 2')
     parser.add_argument('--selfsup-lip-weight', type=float, default=cfg.get('selfsup_lip_weight', 3.0), help='Weight for MediaPipe lip/eye detail loss in Stage 2')
+    parser.add_argument('--stage1-anchor-weight', type=float, default=default_anchor, help='Weight for zero-FLAME Stage 1 identity/camera anchor MSE in Stage 2')
     parser.add_argument('--full-dims', action='store_true', default=cfg.get('full_dims', False), help='Predict all 253/383 GNM dims instead of 170/350 facial subspace')
     parser.add_argument('--device', choices=['cuda', 'cpu'], default=cfg.get('device', 'cuda'))
     parser.add_argument('--seed', type=int, default=cfg.get('seed', 42))
@@ -205,6 +209,8 @@ def compute_batch_losses(
     perceptual_weight: float = 0.0,
     selfsup_lm_weight: float = 2.0,
     selfsup_lip_weight: float = 3.0,
+    anchor_encoder: Optional[torch.nn.Module] = None,
+    stage1_anchor_weight: float = 0.0,
     mask_seed: Optional[int] = None,
     teacher_encoder: Optional[torch.nn.Module] = None,
     flame: Optional[torch.nn.Module] = None,
@@ -297,10 +303,18 @@ def compute_batch_losses(
         visuals['teacher_renders'] = teacher_render
         return total, metrics, visuals
 
-    # Stage 2: zero-FLAME self-supervised fine-tuning with MediaPipe 2D geometry + perceptual anchor.
+    # Stage 2: zero-FLAME self-supervised fine-tuning with MediaPipe 2D geometry + perceptual + Stage 1 anchor.
     mp_lm_ndc = pixels_to_ndc(landmarks_68_px)
     lm_mse = landmark_reprojection_mse(gnm_lm_ndc, mp_lm_ndc, inner_lm_weights)
     lip_detail = lip_and_eye_detail_loss(gnm_lm_ndc, mp_lm_ndc)
+    anchor_loss = images.new_zeros(())
+    if anchor_encoder is not None and stage1_anchor_weight > 0.0:
+        with torch.no_grad():
+            anchor_params = anchor_encoder(images)
+        anchor_loss = (
+            (params['identity'] - anchor_params['identity']).square().mean()
+            + (params['camera'] - anchor_params['camera']).square().mean()
+        )
 
     total = (
         1.0 * recon_l1
@@ -308,6 +322,7 @@ def compute_batch_losses(
         + perceptual_weight * recon_perceptual
         + selfsup_lm_weight * lm_mse
         + selfsup_lip_weight * lip_detail
+        + stage1_anchor_weight * anchor_loss
         + prior_loss
     )
     metrics = {
@@ -317,6 +332,7 @@ def compute_batch_losses(
         'perceptual': float(recon_perceptual.item()),
         'lm_mse': float(lm_mse.item()),
         'lip_detail': float(lip_detail.item()),
+        'anchor': float(anchor_loss.item()),
         'prior': float(prior_loss.item()),
     }
     return total, metrics, visuals
@@ -376,6 +392,12 @@ def main() -> None:
     else:
         loaded = encoder.load_smirk_backbones(smirk_ckpt)
         print(f'Initialized GNMEncoder backbones from SMIRK checkpoint: {loaded}', flush=True)
+
+    anchor_encoder: Optional[torch.nn.Module] = None
+    if args.stage == 'selfsup' and args.stage1_anchor_weight > 0.0:
+        anchor_encoder = copy.deepcopy(encoder).to(device).eval()
+        for param in anchor_encoder.parameters():
+            param.requires_grad_(False)
 
     teacher_encoder = None
     flame = None
@@ -447,10 +469,12 @@ def main() -> None:
         'lr_schedule': args.lr_schedule,
         'min_lr_ratio': args.min_lr_ratio,
         'freeze_backbone_epochs': args.freeze_backbone_epochs,
+        'freeze_shape': args.freeze_shape,
         'augment': args.augment,
         'perceptual_weight': args.perceptual_weight,
         'selfsup_lm_weight': args.selfsup_lm_weight,
         'selfsup_lip_weight': args.selfsup_lip_weight,
+        'stage1_anchor_weight': args.stage1_anchor_weight,
         'train_samples': len(train_dataset),
         'replay_samples': replay_samples,
         'val_samples': len(val_dataset),
@@ -461,6 +485,9 @@ def main() -> None:
     # Create a single persistent Adam optimizer so head moments are preserved when backbones unfreeze.
     start_unfrozen = args.freeze_backbone_epochs <= 0
     encoder.set_backbones_trainable(start_unfrozen)
+    if args.freeze_shape:
+        encoder.shape_encoder.requires_grad_(False)
+        encoder.shape_encoder.eval()
     initial_groups = encoder.parameter_groups(args.head_lr, args.backbone_lr)
     for group in initial_groups:
         group['base_lr'] = group['lr']
@@ -475,6 +502,9 @@ def main() -> None:
         backbones_unfrozen = epoch > args.freeze_backbone_epochs
         encoder.train()
         encoder.set_backbones_trainable(backbones_unfrozen)
+        if args.freeze_shape:
+            encoder.shape_encoder.requires_grad_(False)
+            encoder.shape_encoder.eval()
 
         if backbones_unfrozen and not backbones_added_to_optimizer:
             all_groups = encoder.parameter_groups(args.head_lr, args.backbone_lr)
@@ -509,6 +539,8 @@ def main() -> None:
                 perceptual_weight=args.perceptual_weight,
                 selfsup_lm_weight=args.selfsup_lm_weight,
                 selfsup_lip_weight=args.selfsup_lip_weight,
+                anchor_encoder=anchor_encoder,
+                stage1_anchor_weight=args.stage1_anchor_weight,
                 mask_seed=None,
                 teacher_encoder=teacher_encoder,
                 flame=flame,
@@ -549,6 +581,8 @@ def main() -> None:
                     perceptual_weight=args.perceptual_weight,
                     selfsup_lm_weight=args.selfsup_lm_weight,
                     selfsup_lip_weight=args.selfsup_lip_weight,
+                    anchor_encoder=anchor_encoder,
+                    stage1_anchor_weight=args.stage1_anchor_weight,
                     mask_seed=args.seed * 10000 + val_steps,
                     teacher_encoder=teacher_encoder,
                     flame=flame,
@@ -585,6 +619,8 @@ def main() -> None:
                         perceptual_weight=args.perceptual_weight,
                         selfsup_lm_weight=args.selfsup_lm_weight,
                         selfsup_lip_weight=args.selfsup_lip_weight,
+                        anchor_encoder=anchor_encoder,
+                        stage1_anchor_weight=args.stage1_anchor_weight,
                         mask_seed=args.seed * 20000 + rep_steps,
                         teacher_encoder=teacher_encoder,
                         flame=flame,
@@ -636,7 +672,7 @@ def main() -> None:
         if args.stage == 'selfsup':
             extra = (
                 f' val_lm={val_avg["lm_mse"]:.5f} val_lip={val_avg["lip_detail"]:.5f}'
-                f' val_perc={val_avg["perceptual"]:.4f}'
+                f' val_perc={val_avg["perceptual"]:.4f} val_anc={val_avg["anchor"]:.5f}'
             )
         if replay_val_avg is not None:
             extra += f' replay_recon={replay_val_avg["recon_l1"]:.5f} replay_lm={replay_val_avg["lm_mse"]:.5f}'

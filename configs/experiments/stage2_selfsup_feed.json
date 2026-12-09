@@ -13,6 +13,8 @@
   "lr_schedule": "cosine",
   "min_lr_ratio": 0.1,
   "freeze_backbone_epochs": 0,
+  "freeze_shape": true,
+  "stage1_anchor_weight": 0.05,
   "augment": true,
   "perceptual_weight": 0.15,
   "selfsup_lm_weight": 2.0,

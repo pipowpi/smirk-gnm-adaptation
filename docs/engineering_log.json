@@ -207,10 +207,19 @@
       "id": "STEP-018",
       "date": "2026-12-09",
       "type": "fix",
-      "commit": "next",
+      "commit": "ea53a1f",
       "ref": "feat/gnm-encoder-training",
       "summary": "Upgraded scripts/eval_encoder.py with local 11x11 windowed SSIM, mouth-ROI Recon L1, per-region MediaPipe NME breakdown (brows/nose/eyes/outer_lips/inner_lips), and isolated GPU latency; added replay validation monitoring and Stage 2 loss breakdown logging in scripts/train_encoder.py; made scripts/demo_gnm.py sparse masking deterministic.",
       "reason": "Fix global SSIM inflation and background-diluted metrics in eval_encoder.py, enable empirical audit of MediaPipe-to-68 per-region alignment, and detect in-the-wild drift during Stage 2 FEED training."
+    },
+    {
+      "id": "STEP-019",
+      "date": "2026-12-09",
+      "type": "feature",
+      "commit": "next",
+      "ref": "feat/gnm-encoder-training",
+      "summary": "Added scripts/extract_feed_frames.py (uniform FEED video frame sampler skipping tongue_* by default with resumable Google Drive folder streaming + --delete-raw cleanup), added --freeze-shape and --stage1-anchor-weight (zero-FLAME Stage 1 identity/camera anchor) to scripts/train_encoder.py, updated configs/experiments/stage2_selfsup_feed.json, and added stdlib regression tests.",
+      "reason": "Prepare Stage 2 zero-FLAME expressive fine-tuning on FEED without storing 135 GB of raw MP4s and prevent identity-expression entanglement or camera drift on 17 subjects."
     }
   ],
   "bugs": [
@@ -337,7 +346,7 @@
       "symptom": "eval_encoder.py reported inflated SSIM (~0.967) and included CPU cv2.convexHull masking inside the GPU latency timer.",
       "root_cause": "compute_batch_ssim() used global image mean/variance instead of local 11x11 windowed pooling, and latency timing wrapped build_gnm_masked_input().",
       "fix": "Replaced global SSIM with 11x11 F.avg_pool2d local SSIM, added mouth-ROI L1 and per-region NME, and isolated GPU model+renderer timing in scripts/eval_encoder.py.",
-      "commit": "next",
+      "commit": "ea53a1f",
       "regression_test": "make eval GPU=0"
     }
   ]
