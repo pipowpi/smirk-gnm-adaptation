@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
+import multiprocessing
 import os
 import random
 import sys
 from pathlib import Path
-from typing import Any, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -16,10 +18,11 @@ from skimage.transform import estimate_transform, warp
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / 'src'))
 
-from smirk_gnm.env import git_metadata, resolve_project_paths
 from smirk_gnm.constants import SMIRK_IMAGE_SIZE
+from smirk_gnm.env import git_metadata, resolve_project_paths
 
 IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp'}
+_WORKER_RUN_MEDIAPIPE: Any = None
 
 
 def parse_args() -> argparse.Namespace:
@@ -35,6 +38,12 @@ def parse_args() -> argparse.Namespace:
         '--split-by-folder',
         action='store_true',
         help='Group train/val splits by parent folder (subject/video ID) to prevent subject leakage',
+    )
+    parser.add_argument(
+        '--workers',
+        type=int,
+        default=1,
+        help='Number of parallel CPU worker processes for MediaPipe/warping (e.g. 4-8 on multi-core servers)',
     )
     parser.add_argument('--seed', type=int, default=42)
     return parser.parse_args()
@@ -82,17 +91,50 @@ def crop_with_mediapipe(
     return warped_bgr, warped_lm.astype(np.float32)
 
 
+def _init_worker(smirk_repo_str: str) -> None:
+    """Initialize one isolated MediaPipe FaceLandmarker per spawned worker process."""
+    global _WORKER_RUN_MEDIAPIPE
+    os.environ.setdefault('OMP_NUM_THREADS', '1')
+    os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')
+    cv2.setNumThreads(1)
+    if smirk_repo_str not in sys.path:
+        sys.path.insert(0, smirk_repo_str)
+    # Upstream SMIRK's mediapipe helper resolves assets/face_landmarker.task relative to cwd.
+    os.chdir(smirk_repo_str)
+    from utils.mediapipe_utils import run_mediapipe
+
+    _WORKER_RUN_MEDIAPIPE = run_mediapipe
+
+
+def _process_candidate_worker(task: Tuple[int, str, str, str]) -> Optional[Dict[str, str]]:
+    """Run MediaPipe cropping and save outputs for a single candidate image in a worker process."""
+    idx, image_path_str, input_dir_str, output_dir_str = task
+    image_path = Path(image_path_str)
+    output_dir = Path(output_dir_str)
+    result = crop_with_mediapipe(image_path, _WORKER_RUN_MEDIAPIPE)
+    if result is None:
+        return None
+    warped_bgr, warped_lm = result
+    sample_name = f'{idx:06d}_{image_path.stem}'
+    crop_rel = f'crops/{sample_name}.png'
+    lm_rel = f'landmarks/{sample_name}.npy'
+    cv2.imwrite(str(output_dir / crop_rel), warped_bgr)
+    np.save(output_dir / lm_rel, warped_lm)
+    group_id = str(image_path.parent.relative_to(Path(input_dir_str)))
+    return {
+        'name': sample_name,
+        'group': group_id,
+        'crop': crop_rel,
+        'landmarks': lm_rel,
+    }
+
+
 def main() -> None:
     """Crop raw face images, extract landmarks, and write ``manifest.json`` with train/val splits."""
     args = parse_args()
     smirk_repo = args.smirk_repo.resolve()
     input_dir = args.input_dir.resolve()
     output_dir = args.output_dir.resolve()
-
-    sys.path.insert(0, str(smirk_repo))
-    # Upstream SMIRK's mediapipe helper resolves assets/face_landmarker.task relative to cwd.
-    os.chdir(smirk_repo)
-    from utils.mediapipe_utils import run_mediapipe
 
     candidates = discover_images(input_dir)
     if not candidates:
@@ -108,28 +150,54 @@ def main() -> None:
     crops_dir.mkdir(parents=True, exist_ok=True)
     landmarks_dir.mkdir(parents=True, exist_ok=True)
 
-    samples = []
+    samples: List[Dict[str, str]] = []
     skipped = 0
-    for idx, image_path in enumerate(candidates):
-        result = crop_with_mediapipe(image_path, run_mediapipe)
-        if result is None:
-            skipped += 1
-            continue
-        warped_bgr, warped_lm = result
-        sample_name = f'{idx:06d}_{image_path.stem}'
-        crop_rel = f'crops/{sample_name}.png'
-        lm_rel = f'landmarks/{sample_name}.npy'
-        cv2.imwrite(str(output_dir / crop_rel), warped_bgr)
-        np.save(output_dir / lm_rel, warped_lm)
-        group_id = str(image_path.parent.relative_to(input_dir))
-        samples.append({
-            'name': sample_name,
-            'group': group_id,
-            'crop': crop_rel,
-            'landmarks': lm_rel,
-        })
-        if len(samples) % 250 == 0:
-            print(f'Processed {len(samples)} valid faces ({skipped} skipped)...', flush=True)
+
+    if args.workers <= 1:
+        sys.path.insert(0, str(smirk_repo))
+        os.chdir(smirk_repo)
+        from utils.mediapipe_utils import run_mediapipe
+
+        for idx, image_path in enumerate(candidates):
+            result = crop_with_mediapipe(image_path, run_mediapipe)
+            if result is None:
+                skipped += 1
+                continue
+            warped_bgr, warped_lm = result
+            sample_name = f'{idx:06d}_{image_path.stem}'
+            crop_rel = f'crops/{sample_name}.png'
+            lm_rel = f'landmarks/{sample_name}.npy'
+            cv2.imwrite(str(output_dir / crop_rel), warped_bgr)
+            np.save(output_dir / lm_rel, warped_lm)
+            group_id = str(image_path.parent.relative_to(input_dir))
+            samples.append({
+                'name': sample_name,
+                'group': group_id,
+                'crop': crop_rel,
+                'landmarks': lm_rel,
+            })
+            if len(samples) % 250 == 0:
+                print(f'Processed {len(samples)} valid faces ({skipped} skipped)...', flush=True)
+    else:
+        tasks = [
+            (idx, str(image_path), str(input_dir), str(output_dir))
+            for idx, image_path in enumerate(candidates)
+        ]
+        # Spawn avoids fork-safety deadlocks with MediaPipe/TFLite C++ thread pools.
+        ctx = multiprocessing.get_context('spawn')
+        with concurrent.futures.ProcessPoolExecutor(
+            max_workers=args.workers,
+            mp_context=ctx,
+            initializer=_init_worker,
+            initargs=(str(smirk_repo),),
+        ) as executor:
+            for record in executor.map(_process_candidate_worker, tasks, chunksize=16):
+                if record is None:
+                    skipped += 1
+                    continue
+                samples.append(record)
+                if len(samples) % 250 == 0:
+                    print(f'Processed {len(samples)} valid faces ({skipped} skipped)...', flush=True)
 
     if not samples:
         raise SystemExit('No valid faces were detected in the input directory.')

@@ -225,10 +225,19 @@
       "id": "STEP-020",
       "date": "2026-12-09",
       "type": "experiment",
-      "commit": "next",
+      "commit": "95e21fc",
       "ref": "feat/gnm-encoder-training",
       "summary": "Rebalanced Stage 2 loss weights in configs/experiments/stage2_selfsup_feed.json (perceptual_weight 0.15->0.08, selfsup_lm_weight 2.0->3.5, selfsup_lip_weight 3.0->6.0, stage1_anchor_weight 0.05->0.25) based on 1-epoch FEED 2-subject smoke-test loss-scale audit (unseen FEED outer/inner lip NME improved 0.0676->0.0482 and 0.0577->0.0422).",
       "reason": "Reduce VGG perceptual dominance (38% of gradient) while strengthening MediaPipe lip/eye geometry and Stage 1 anchor before the 9-subject full Stage 2 run."
+    },
+    {
+      "id": "STEP-021",
+      "date": "2026-12-09",
+      "type": "feature",
+      "commit": "next",
+      "ref": "feat/gnm-encoder-training",
+      "summary": "Added --workers spawn-based CPU multiprocessing (ProcessPoolExecutor with per-worker MediaPipe initializer and single-threaded OpenCV/OpenMP) to scripts/prepare_dataset.py while preserving deterministic manifest ordering.",
+      "reason": "Speed up CPU-bound MediaPipe cropping and image warping across 10k+ FEED frames by 4-8x without fork deadlocks."
     }
   ],
   "bugs": [
