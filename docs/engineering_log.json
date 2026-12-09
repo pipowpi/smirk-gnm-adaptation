@@ -171,10 +171,19 @@
       "id": "STEP-014",
       "date": "2026-12-09",
       "type": "experiment",
-      "commit": "next",
+      "commit": "5791625",
       "ref": "feat/gnm-encoder-training",
       "summary": "Added 20k mixed in-the-wild dataset spec (10k flwrlabs/celeba + 10k merkol/ffhq-256), Stage 1 experiment config stage1_teacher_celeba_ffhq_20k.json, and Makefile targets prep-celeba-ffhq and stage1-20k.",
       "reason": "Stage 1 v2 performed strongly on unseen CelebA faces but struggled with harsh lighting, facial hair, and OOD poses on test_image2; scaling to 20k with 50% FFHQ adds real-world diversity before Stage 2 on FEED."
+    },
+    {
+      "id": "STEP-015",
+      "date": "2026-12-09",
+      "type": "milestone",
+      "commit": "next",
+      "ref": "feat/gnm-encoder-training",
+      "summary": "Completed 15-epoch Stage 1 20k CelebA+FFHQ run (19,938 valid faces; Ep 15 best val_total=0.06941 [-9.0%], val_render_l1=0.02759 [-16.7%], val_lm_mse=0.00042 [-16.0%], val_lip_detail=0.00017 [-15.0%], val_overshoot=0.00232 [-22.4%], val_recon=0.05781), archived curated figures, and updated stage2_selfsup_feed.json to resume from stage1_teacher_celeba_ffhq_20k/best.pt.",
+      "reason": "Promoted the stronger 20k mixed-dataset checkpoint as the Stage 2 warm-start after confirming substantial geometric and visual gains."
     }
   ],
   "bugs": [

@@ -136,24 +136,25 @@ These metrics are single-image overfit diagnostics verifying renderer and transl
 
 ![Phase 1 FLAME vs GNM error heatmap](docs/results/phase1_hockey_mask/diff_heatmap.png)
 
-## Phase 2 Stage 1 Milestone (`docs/results/stage1_teacher_celeba_5k_v2/`)
+## Phase 2 Stage 1 Milestone (`docs/results/stage1_teacher_celeba_ffhq_20k/`)
 
-Trained `GNMEncoder` (170 head identity, 350 facial expression, 6 pose/camera) on 4,478 CelebA crops (`val=498`) for 15 epochs on RTX 2080 Ti with frozen `SmirkGenerator` and standalone `GNMRenderer` (`hockey_mask`).
+Trained `GNMEncoder` (170 head identity, 350 facial expression, 6 pose/camera) for 15 epochs on RTX 2080 Ti with frozen `SmirkGenerator` and standalone `GNMRenderer` (`hockey_mask`), scaling from 5k CelebA to a 20k 50/50 mix of CelebA and FFHQ-256 (`19,938` valid crops: `train=17,944`, `val=1,994`, `skipped=62`).
 
-| Run | Best Epoch | `val_total` | `val_render_l1` | `val_lm_mse` | `val_lip_detail` | `val_overshoot` | `val_recon` |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Stage 1 v1 (`stage1_teacher_celeba_5k`) | Ep 10 | `0.07539` | `0.03711` | `0.00050` | — | — | `0.05802` (`0.05769` Ep 15) |
-| Stage 1 v2 (`stage1_teacher_celeba_5k_v2`) | Ep 15 | `0.07624` | `0.03311` | `0.00050` | `0.00020` | `0.00299` | `0.05747` |
+| Run | Dataset | Best Epoch | `val_total` | `val_render_l1` | `val_lm_mse` | `val_lip_detail` | `val_overshoot` | `val_recon` |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stage 1 v1 (`stage1_teacher_celeba_5k`) | CelebA 5k | Ep 10 | `0.07539` | `0.03711` | `0.00050` | — | — | `0.05802` (`0.05769` Ep 15) |
+| Stage 1 v2 (`stage1_teacher_celeba_5k_v2`) | CelebA 5k | Ep 15 | `0.07624` | `0.03311` | `0.00050` | `0.00020` | `0.00299` | `0.05747` |
+| **Stage 1 20k (`stage1_teacher_celeba_ffhq_20k`)** | **CelebA 10k + FFHQ 10k** | **Ep 15** | **`0.06941`** | **`0.02759`** | **`0.00042`** | **`0.00017`** | **`0.00232`** | `0.05781` |
 
-Stage 1 v2 added outer-lip curvature/gap loss (`4.0`), a 3x mouth-ROI shading boost, silhouette overshoot penalty (`1.5`), stronger jaw contour weights (`0.75`), and relaxed identity/expression priors (`3e-5`), cutting `val_render_l1` by **10.8%** and `val_lip_detail` by **5.4x** while improving `val_recon` to `0.05747`. Unseen CelebA validation faces track FLAME closely across frontal and 3/4 poses; remaining dampening on extreme out-of-distribution expressions (frown on `test_image1`, asymmetric wink on `test_image2`) reflects CelebA's neutral/smiling bias and motivates mixed-dataset scale-up and Stage 2 fine-tuning on FEED.
+Stage 1 v2 added outer-lip curvature/gap loss (`4.0`), a 3x mouth-ROI shading boost, silhouette overshoot penalty (`1.5`), stronger jaw contour weights (`0.75`), and relaxed identity/expression priors (`3e-5`). Scaling to 20k CelebA + FFHQ-256 with identical hyperparameters reduced every geometric validation metric by **15%–22%** (`val_total` `-9.0%`, `val_render_l1` `-16.7%`, `val_lm_mse` `-16.0%`, `val_lip_detail` `-15.0%`, `val_overshoot` `-22.4%`) and visibly sharpened both unseen validation faces and zero-FLAME extreme-frown inference (`test_image1`).
 
-**Unseen CelebA validation grid (Stage 1 v2, Epoch 15)** (Input, FLAME teacher render, GNM `hockey_mask` render, frozen `SmirkGenerator` reconstruction):
+**Unseen CelebA + FFHQ validation grid (Stage 1 20k, Epoch 15)** (Input, FLAME teacher render, GNM `hockey_mask` render, frozen `SmirkGenerator` reconstruction):
 
-![Phase 2 Stage 1 v2 unseen CelebA validation grid](docs/results/stage1_teacher_celeba_5k_v2/val_epoch_0015.png)
+![Phase 2 Stage 1 20k unseen CelebA+FFHQ validation grid](docs/results/stage1_teacher_celeba_ffhq_20k/val_epoch_0015.png)
 
-**Standalone zero-FLAME `demo_gnm.py` output (Stage 1 v2 `best.pt`)** (Input, GNM `hockey_mask` render, frozen `SmirkGenerator` reconstruction):
+**Standalone zero-FLAME `demo_gnm.py` output (Stage 1 20k `best.pt`)** (Input, GNM `hockey_mask` render, frozen `SmirkGenerator` reconstruction):
 
-![Phase 2 Stage 1 v2 standalone GNM demo](docs/results/stage1_teacher_celeba_5k_v2/demo_test_image1.png)
+![Phase 2 Stage 1 20k standalone GNM demo](docs/results/stage1_teacher_celeba_ffhq_20k/demo_test_image1.png)
 
 ## Releases
 

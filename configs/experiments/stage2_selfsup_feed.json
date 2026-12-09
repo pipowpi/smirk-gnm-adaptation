@@ -2,7 +2,7 @@
   "run_name": "stage2_selfsup_feed",
   "stage": "selfsup",
   "dataset_rel": "processed/feed_v1",
-  "resume_rel": "stage1_teacher_celeba_5k_v2/best.pt",
+  "resume_rel": "stage1_teacher_celeba_ffhq_20k/best.pt",
   "epochs": 10,
   "batch_size": 8,
   "num_workers": 4,
