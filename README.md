@@ -166,6 +166,40 @@ On unseen in-the-wild faces, Stage 1 20k matches Phase 1's per-image silhouette 
 
 ![Phase 2 Stage 1 20k standalone GNM demo](docs/results/stage1_teacher_celeba_ffhq_20k/demo_test_image1.png)
 
+## Phase 2 Stage 2 Milestone (`docs/results/stage2_selfsup_feed/`)
+
+Fine-tuned `GNMEncoder` from `stage1_teacher_celeba_ffhq_20k/best.pt` for 10 epochs with **zero FLAME** (`--stage selfsup`) on 9 FEED subjects (`7` train / `2` unseen val subjects via `--split-by-folder --val-ratio 0.2`, 50 deterministic frames/video across 24 non-tongue sequences) mixed 1:1 with CelebA+FFHQ replay, using photometric L1 (`1.0`), spatial gradient L1 (`0.5`), frozen VGG16 perceptual (`0.08`), brow-excluded MediaPipe inner-face landmark MSE (`3.5`) + lip/eye detail (`6.0`), frozen `shape_encoder` (`--freeze-shape`), and a zero-FLAME Stage 1 identity/camera anchor (`0.25`).
+
+Over 10 epochs, unseen FEED validation converged smoothly (`val_total` `0.08428 -> 0.08180`, `val_lm` `0.00169 -> 0.00139` [-17.8%], `val_lip` `0.00060 -> 0.00040` [-33.3%], `val_anc` `0.00064`) while CelebA+FFHQ replay improved (`replay_lm` `0.00049 -> 0.00039` [-20.4%], `replay_recon` `0.05610 -> 0.05589`).
+
+**Unseen expressive FEED subjects (`feed_v1` `val`, 300 frames across 2 unseen subjects — Per-Region MediaPipe NME):**
+
+| Model | Brows (17..26) | Nose (27..35) | Eyes (36..47) | Outer Lips (48..59) | Inner Lips (60..67) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| SMIRK-FLAME (baseline) | `0.0947` | `0.0650` | `0.0402` | `0.0726` | `0.0715` |
+| `stage1_teacher_celeba_ffhq_20k` | `0.0902` | `0.0820` | `0.0457` | `0.0803` | `0.0791` |
+| **`stage2_selfsup_feed`** | **`0.0873`** | **`0.0567`** | **`0.0339`** | **`0.0410`** | **`0.0433`** |
+
+**Held-out in-the-wild faces (`celeba_ffhq_20k_v1` `val`, 300 images — no-forgetting check):**
+
+| Model | Sil. IoU | Render L1 | Inner NME | Face L1 | Mouth L1 | PSNR (dB) | SSIM (11x11) | GPU ms/img |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| SMIRK-FLAME (baseline) | `1.0000` (ref) | `0.00000` (ref) | `0.0438` | `0.04986` | `0.05096` | `25.31` | `0.8395` | `3.43` |
+| `stage1_teacher_celeba_ffhq_20k` | `0.9632` | `0.02956` | `0.0445` | `0.04951` | `0.05086` | `25.32` | `0.8399` | `3.08` |
+| **`stage2_selfsup_feed`** | `0.9457` | `0.04871` | **`0.0351`** | **`0.04924`** | **`0.05077`** | **`25.35`** | **`0.8403`** | **`3.31`** |
+
+Stage 2 cuts unseen FEED outer-lip NME by **48.9%** (`0.0803 -> 0.0410`) and inner-lip NME by **45.3%** (`0.0791 -> 0.0433`) relative to Stage 1 (beating SMIRK-FLAME by **43.5%** and **39.4%**), while simultaneously beating SMIRK-FLAME on held-out CelebA+FFHQ Face L1 (`0.04924`), Mouth L1 (`0.05077`), PSNR (`25.35 dB`), local `11x11` SSIM (`0.8403`), Inner NME (`0.0351`), and GPU latency (`3.31 ms/img`).
+
+**Unseen FEED validation grid (Stage 2, Epoch 10)** (Input, GNM `hockey_mask` render, frozen `SmirkGenerator` reconstruction):
+
+![Phase 2 Stage 2 unseen FEED validation grid](docs/results/stage2_selfsup_feed/val_epoch_0010.png)
+
+**Standalone zero-FLAME `demo_gnm.py` outputs (Stage 2 `best.pt`, `--render_orig`)** showing crisp frown and tight asymmetric wink/smirk geometry:
+
+![Phase 2 Stage 2 standalone GNM demo test_image1](docs/results/stage2_selfsup_feed/test_image1.png)
+
+![Phase 2 Stage 2 standalone GNM demo test_image2](docs/results/stage2_selfsup_feed/test_image2.png)
+
 ## Releases
 
 - **`v0.3.0-stage1-encoder`**: Completed Phase 2 Stage 1 `GNMEncoder` training pipeline (`train_encoder.py`, `prepare_dataset.py`, `download_celeba.py`, `demo_gnm.py`), config-driven `Makefile` launcher, dataset registry (`configs/datasets.json`) with `manifest_sha256` provenance, centralized `runtime.py`, repo-scoped lightweight CI (`.github/workflows/ci.yml`), structured engineering ledger (`docs/engineering_log.json`), and verified Stage 1 v2 CelebA 5k zero-FLAME demo results.
