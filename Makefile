@@ -1,4 +1,4 @@
-.PHONY: install test prep-celeba stage1 stage1-v2 stage2 demo
+.PHONY: install test prep-celeba prep-celeba-ffhq stage1 stage1-v2 stage1-20k stage2 demo
 
 PYTHON ?= python
 GPU ?= 0
@@ -21,6 +21,12 @@ prep-celeba:
 	$(PYTHON) scripts/download_celeba.py --output-dir "$$DATA_ROOT/raw/celeba_5k" --max-images 5000 && \
 	$(PYTHON) scripts/prepare_dataset.py --input-dir "$$DATA_ROOT/raw/celeba_5k" --output-dir "$$DATA_ROOT/processed/celeba_5k_v1" --max-images 5000 --val-ratio 0.1 --seed 42
 
+prep-celeba-ffhq:
+	@$(RUN_ENV) && \
+	$(PYTHON) scripts/download_celeba.py --dataset-id flwrlabs/celeba --output-dir "$$DATA_ROOT/raw/celeba_ffhq_20k/celeba" --max-images 10000 && \
+	$(PYTHON) scripts/download_celeba.py --dataset-id merkol/ffhq-256 --output-dir "$$DATA_ROOT/raw/celeba_ffhq_20k/ffhq" --max-images 10000 && \
+	$(PYTHON) scripts/prepare_dataset.py --input-dir "$$DATA_ROOT/raw/celeba_ffhq_20k" --output-dir "$$DATA_ROOT/processed/celeba_ffhq_20k_v1" --max-images 20000 --val-ratio 0.1 --seed 42
+
 stage1:
 	@$(RUN_ENV) && \
 	mkdir -p "$$OUTPUT_ROOT/stage1_teacher_celeba_5k" && \
@@ -34,6 +40,13 @@ stage1-v2:
 	CUDA_VISIBLE_DEVICES=$(GPU) $(PYTHON) -u scripts/train_encoder.py \
 		--config configs/experiments/stage1_teacher_celeba_5k_v2.json \
 		2>&1 | tee "$$OUTPUT_ROOT/stage1_teacher_celeba_5k_v2/train.log"
+
+stage1-20k:
+	@$(RUN_ENV) && \
+	mkdir -p "$$OUTPUT_ROOT/stage1_teacher_celeba_ffhq_20k" && \
+	CUDA_VISIBLE_DEVICES=$(GPU) $(PYTHON) -u scripts/train_encoder.py \
+		--config configs/experiments/stage1_teacher_celeba_ffhq_20k.json \
+		2>&1 | tee "$$OUTPUT_ROOT/stage1_teacher_celeba_ffhq_20k/train.log"
 
 stage2:
 	@$(RUN_ENV) && \

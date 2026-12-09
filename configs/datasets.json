@@ -20,6 +20,23 @@
       "download_cmd": "python scripts/download_celeba.py --output-dir \"$DATA_ROOT/raw/celeba_5k\" --max-images 5000",
       "prepare_cmd": "python scripts/prepare_dataset.py --input-dir \"$DATA_ROOT/raw/celeba_5k\" --output-dir \"$DATA_ROOT/processed/celeba_5k_v1\" --max-images 5000 --val-ratio 0.1 --seed 42"
     },
+    "celeba_ffhq_20k": {
+      "stage": "stage1_teacher",
+      "purpose": "Scaled 50/50 in-the-wild mix (10k CelebA + 10k FFHQ-256) for stronger age, lighting, facial-hair, and pose generalization.",
+      "source_type": "huggingface",
+      "dataset_ids": [
+        "flwrlabs/celeba",
+        "merkol/ffhq-256"
+      ],
+      "split": "train",
+      "revision": null,
+      "max_images": 20000,
+      "split_strategy": "random",
+      "val_ratio": 0.1,
+      "seed": 42,
+      "download_cmd": "python scripts/download_celeba.py --dataset-id flwrlabs/celeba --output-dir \"$DATA_ROOT/raw/celeba_ffhq_20k/celeba\" --max-images 10000 && python scripts/download_celeba.py --dataset-id merkol/ffhq-256 --output-dir \"$DATA_ROOT/raw/celeba_ffhq_20k/ffhq\" --max-images 10000",
+      "prepare_cmd": "python scripts/prepare_dataset.py --input-dir \"$DATA_ROOT/raw/celeba_ffhq_20k\" --output-dir \"$DATA_ROOT/processed/celeba_ffhq_20k_v1\" --max-images 20000 --val-ratio 0.1 --seed 42"
+    },
     "feed": {
       "stage": "stage2_selfsup",
       "purpose": "Rich facial expression diversity for zero-FLAME self-supervised fine-tuning.",
