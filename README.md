@@ -138,7 +138,18 @@ These metrics are single-image overfit diagnostics verifying renderer and transl
 
 ## Phase 2 Stage 1 Milestone (`docs/results/stage1_teacher_celeba_5k_v2/`)
 
-Trained `GNMEncoder` (170 head identity, 350 facial expression, 6 pose/camera) on 4,478 CelebA crops (`val=498`) for 15 epochs on RTX 2080 Ti with frozen `SmirkGenerator` and standalone `GNMRenderer` (`hockey_mask`). Stage 1 v1 converged from `val_total = 0.1288` to `0.0754` (`val_recon = 0.0577`). Stage 1 v2 added outer-lip curvature/gap loss, a 3x mouth-ROI shading boost, silhouette overshoot penalty, and stronger jaw contour weights, visibly improving lip frown curvature, eye openness, and cheek width in zero-FLAME inference (`scripts/demo_gnm.py`). Remaining expression dampening on extreme frowns reflects CelebA's neutral/smiling bias and motivates Stage 2 fine-tuning on FEED.
+Trained `GNMEncoder` (170 head identity, 350 facial expression, 6 pose/camera) on 4,478 CelebA crops (`val=498`) for 15 epochs on RTX 2080 Ti with frozen `SmirkGenerator` and standalone `GNMRenderer` (`hockey_mask`).
+
+| Run | Best Epoch | `val_total` | `val_render_l1` | `val_lm_mse` | `val_lip_detail` | `val_overshoot` | `val_recon` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stage 1 v1 (`stage1_teacher_celeba_5k`) | Ep 10 | `0.07539` | `0.03711` | `0.00050` | — | — | `0.05802` (`0.05769` Ep 15) |
+| Stage 1 v2 (`stage1_teacher_celeba_5k_v2`) | Ep 15 | `0.07624` | `0.03311` | `0.00050` | `0.00020` | `0.00299` | `0.05747` |
+
+Stage 1 v2 added outer-lip curvature/gap loss (`4.0`), a 3x mouth-ROI shading boost, silhouette overshoot penalty (`1.5`), stronger jaw contour weights (`0.75`), and relaxed identity/expression priors (`3e-5`), cutting `val_render_l1` by **10.8%** and `val_lip_detail` by **5.4x** while improving `val_recon` to `0.05747`. Unseen CelebA validation faces track FLAME closely across frontal and 3/4 poses; remaining dampening on extreme out-of-distribution expressions (frown on `test_image1`, asymmetric wink on `test_image2`) reflects CelebA's neutral/smiling bias and motivates mixed-dataset scale-up and Stage 2 fine-tuning on FEED.
+
+**Unseen CelebA validation grid (Stage 1 v2, Epoch 15)** (Input, FLAME teacher render, GNM `hockey_mask` render, frozen `SmirkGenerator` reconstruction):
+
+![Phase 2 Stage 1 v2 unseen CelebA validation grid](docs/results/stage1_teacher_celeba_5k_v2/val_epoch_0015.png)
 
 **Standalone zero-FLAME `demo_gnm.py` output (Stage 1 v2 `best.pt`)** (Input, GNM `hockey_mask` render, frozen `SmirkGenerator` reconstruction):
 

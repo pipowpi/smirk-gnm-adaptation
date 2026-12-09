@@ -160,12 +160,12 @@
     },
     {
       "id": "STEP-013",
-      "date": "2026-12-05",
+      "date": "2026-12-09",
       "type": "milestone",
-      "commit": "next",
+      "commit": "8d21e3b",
       "ref": "v0.3.0-stage1-encoder",
-      "summary": "Completed Stage 1 teacher warm-start on CelebA 5k (v1 val_total 0.1288 -> 0.0754; v2 sharper lip frown, wider eyes, tighter cheek silhouette on zero-FLAME demo_gnm.py), saved curated demo figure, and promoted feat/gnm-encoder-training to main.",
-      "reason": "Checkpoint verified Stage 1 encoder milestone in main before starting Stage 2 expressive fine-tuning on FEED."
+      "summary": "Verified Stage 1 teacher warm-start on CelebA 5k (v1 Ep 10 val_total=0.07539, val_render_l1=0.03711, val_recon=0.05769; v2 Ep 15 val_total=0.07624, val_render_l1=0.03311 [-10.8%], val_lm_mse=0.00050, val_lip_detail=0.00020 [-5.4x], val_overshoot=0.00299, val_recon=0.05747), archived curated validation grid and demo figure, and promoted Stage 1 v2 milestone to main.",
+      "reason": "Lock in verified CelebA 5k Stage 1 v2 ablation baseline on main before scaling up to a mixed in-the-wild + expressive dataset and Stage 2 zero-FLAME fine-tuning."
     }
   ],
   "bugs": [
