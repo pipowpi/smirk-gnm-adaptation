@@ -6,16 +6,18 @@ Stage 1 (``--stage teacher``):
     onto the exact shading and camera manifold expected by SmirkGenerator.
 
 Stage 2 (``--stage selfsup``):
-    Removes FLAME completely and fine-tunes GNMEncoder purely through
+    Removes FLAME completely and fine-tunes GNMEncoder through
     ``GNMEncoder -> GNM -> GNMRenderer -> Frozen SmirkGenerator`` using
-    photometric L1, spatial gradient L1, and GNM parameter regularization.
+    photometric L1, spatial gradient L1, frozen VGG16 perceptual loss,
+    zero-FLAME MediaPipe 2D inner-face landmark & lip/eye detail supervision,
+    and GNM parameter regularization (with optional Stage 1 dataset replay).
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
-import os
+import math
 import sys
 import time
 from pathlib import Path
@@ -24,13 +26,25 @@ from typing import Any, Dict, Optional, Tuple
 import numpy as np
 import torch
 from PIL import Image
-from torch.utils.data import DataLoader
+from torch.utils.data import ConcatDataset, DataLoader, Dataset, Subset
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / 'src'))
 
-from smirk_gnm.dataset import FaceCropDataset, build_gnm_masked_input
+from smirk_gnm.dataset import FaceCropDataset, build_gnm_masked_input, pixels_to_ndc
 from smirk_gnm.env import git_metadata, resolve_project_paths
+from smirk_gnm.losses import (
+    VGGPerceptualLoss,
+    build_mouth_roi_mask_batch,
+    default_landmark_weights,
+    gnm_parameter_prior,
+    inner_face_landmark_weights,
+    landmark_reprojection_mse,
+    lip_and_eye_detail_loss,
+    masked_gradient_l1_loss,
+    masked_l1_loss,
+    silhouette_overshoot_loss,
+)
 from smirk_gnm.runtime import (
     bootstrap_external_repos,
     create_face_hull_mask,
@@ -38,16 +52,6 @@ from smirk_gnm.runtime import (
     load_frozen_smirk_generator,
     load_torch_checkpoint,
     preload_gnm_landmarks_on_device,
-)
-from smirk_gnm.losses import (
-    build_mouth_roi_mask_batch,
-    default_landmark_weights,
-    gnm_parameter_prior,
-    landmark_reprojection_mse,
-    lip_and_eye_detail_loss,
-    masked_gradient_l1_loss,
-    masked_l1_loss,
-    silhouette_overshoot_loss,
 )
 
 
@@ -63,12 +67,19 @@ def parse_args() -> argparse.Namespace:
         cfg = json.loads(pre_args.config.read_text())
 
     default_data_dir = (defaults['data_root'] / cfg['dataset_rel']) if 'dataset_rel' in cfg else None
+    default_replay_dir = (
+        (defaults['data_root'] / cfg['replay_dataset_rel']) if 'replay_dataset_rel' in cfg else None
+    )
     default_out_dir = (defaults['output_root'] / cfg['run_name']) if 'run_name' in cfg else None
     default_resume = (defaults['output_root'] / cfg['resume_rel']) if 'resume_rel' in cfg else None
+    default_stage = cfg.get('stage')
+    default_perceptual = cfg.get('perceptual_weight', 0.15 if default_stage == 'selfsup' else 0.0)
 
     parser = argparse.ArgumentParser(description=__doc__, parents=[pre])
-    parser.add_argument('--stage', choices=['teacher', 'selfsup'], default=cfg.get('stage'), required=('stage' not in cfg))
+    parser.add_argument('--stage', choices=['teacher', 'selfsup'], default=default_stage, required=(default_stage is None))
     parser.add_argument('--data-dir', type=Path, default=default_data_dir, required=(default_data_dir is None), help='Preprocessed dataset dir with manifest.json')
+    parser.add_argument('--replay-data-dir', type=Path, default=default_replay_dir, help='Optional replay dataset dir mixed into train split (e.g. celeba_ffhq_20k_v1)')
+    parser.add_argument('--replay-max-samples', type=int, default=cfg.get('replay_max_samples', 0), help='Optional cap on replay train samples (0 = match primary train size)')
     parser.add_argument('--output-dir', type=Path, default=default_out_dir, required=(default_out_dir is None))
     parser.add_argument('--smirk-repo', type=Path, default=defaults['smirk_repo'])
     parser.add_argument('--gnm-repo', type=Path, default=defaults['gnm_repo'])
@@ -81,14 +92,39 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--num-workers', type=int, default=cfg.get('num_workers', 4))
     parser.add_argument('--head-lr', type=float, default=cfg.get('head_lr', 3e-4))
     parser.add_argument('--backbone-lr', type=float, default=cfg.get('backbone_lr', 3e-5))
+    parser.add_argument('--lr-schedule', choices=['cosine', 'constant'], default=cfg.get('lr_schedule', 'cosine'))
+    parser.add_argument('--min-lr-ratio', type=float, default=cfg.get('min_lr_ratio', 0.1))
     parser.add_argument('--freeze-backbone-epochs', type=int, default=cfg.get('freeze_backbone_epochs', 2))
+    parser.add_argument('--augment', action='store_true', default=cfg.get('augment', False), help='Enable horizontal flip and mild color jitter on train split')
+    parser.add_argument('--perceptual-weight', type=float, default=default_perceptual, help='Weight for frozen VGG16 perceptual loss on gnm_recon (Stage 2 default 0.15)')
+    parser.add_argument('--selfsup-lm-weight', type=float, default=cfg.get('selfsup_lm_weight', 2.0), help='Weight for MediaPipe inner-face 2D landmark MSE in Stage 2')
+    parser.add_argument('--selfsup-lip-weight', type=float, default=cfg.get('selfsup_lip_weight', 3.0), help='Weight for MediaPipe lip/eye detail loss in Stage 2')
     parser.add_argument('--full-dims', action='store_true', default=cfg.get('full_dims', False), help='Predict all 253/383 GNM dims instead of 170/350 facial subspace')
     parser.add_argument('--device', choices=['cuda', 'cpu'], default=cfg.get('device', 'cuda'))
     parser.add_argument('--seed', type=int, default=cfg.get('seed', 42))
     return parser.parse_args()
 
 
-# Checkpoint loading and frozen SmirkGenerator setup live in smirk_gnm.runtime.
+def cosine_lr_multiplier(epoch: int, total_epochs: int, min_lr_ratio: float = 0.1) -> float:
+    """Compute smooth cosine decay multiplier in ``[min_lr_ratio, 1.0]`` for 1-indexed ``epoch``."""
+    if total_epochs <= 1:
+        return 1.0
+    progress = min(max((epoch - 1) / float(total_epochs - 1), 0.0), 1.0)
+    return min_lr_ratio + 0.5 * (1.0 - min_lr_ratio) * (1.0 + math.cos(math.pi * progress))
+
+
+def apply_lr_schedule(
+    optimizer: torch.optim.Optimizer,
+    epoch: int,
+    total_epochs: int,
+    schedule: str,
+    min_lr_ratio: float,
+) -> float:
+    """Update all optimizer parameter groups in-place using each group's ``base_lr``."""
+    mult = cosine_lr_multiplier(epoch, total_epochs, min_lr_ratio) if schedule == 'cosine' else 1.0
+    for group in optimizer.param_groups:
+        group['lr'] = float(group['base_lr']) * mult
+    return mult
 
 
 def resolve_flame_model_path(smirk_repo: Path, explicit: Optional[Path]) -> Path:
@@ -100,6 +136,31 @@ def resolve_flame_model_path(smirk_repo: Path, explicit: Optional[Path]) -> Path
         return baseline
     fallback = smirk_repo / 'assets/FLAME2020/generic_model_numpy.pkl'
     return fallback if fallback.is_file() else baseline
+
+
+def build_train_dataset(
+    primary_dir: Path,
+    augment: bool,
+    replay_dir: Optional[Path],
+    replay_max_samples: int,
+    seed: int,
+) -> Tuple[Dataset, int]:
+    """Build primary train dataset, optionally concatenated with a deterministic replay slice."""
+    primary = FaceCropDataset(primary_dir, split='train', augment=augment)
+    if replay_dir is None:
+        return primary, 0
+
+    replay = FaceCropDataset(replay_dir, split='train', augment=augment)
+    cap = replay_max_samples if replay_max_samples > 0 else len(primary)
+    if cap < len(replay):
+        rng = np.random.default_rng(seed)
+        indices = sorted(rng.choice(len(replay), size=cap, replace=False).tolist())
+        replay_subset: Dataset = Subset(replay, indices)
+        replay_count = len(indices)
+    else:
+        replay_subset = replay
+        replay_count = len(replay)
+    return ConcatDataset([primary, replay_subset]), replay_count
 
 
 def save_validation_grid(
@@ -136,9 +197,15 @@ def compute_batch_losses(
     generator: torch.nn.Module,
     landmark_type: object,
     landmark_weights: torch.Tensor,
+    inner_lm_weights: torch.Tensor,
     create_mask_fn: Any,
     masking_module: Any,
     device: torch.device,
+    perceptual_loss_fn: Optional[torch.nn.Module] = None,
+    perceptual_weight: float = 0.0,
+    selfsup_lm_weight: float = 2.0,
+    selfsup_lip_weight: float = 3.0,
+    mask_seed: Optional[int] = None,
     teacher_encoder: Optional[torch.nn.Module] = None,
     flame: Optional[torch.nn.Module] = None,
     flame_renderer: Optional[torch.nn.Module] = None,
@@ -147,6 +214,7 @@ def compute_batch_losses(
     """Run one forward pass and compute Stage 1 (teacher) or Stage 2 (selfsup) losses."""
     images = batch['image'].to(device)
     landmarks_px = batch['landmarks_px'].to(device)
+    landmarks_68_px = batch['landmarks_68_px'].to(device)
 
     params = encoder(images)
     gnm_inputs = {key: val for key, val in params.items() if key != 'camera'}
@@ -156,7 +224,12 @@ def compute_batch_losses(
     gnm_lm_ndc = gnm_out['landmarks']
 
     masked_input = build_gnm_masked_input(
-        images, landmarks_px, gnm_render, create_mask_fn, masking_module
+        images,
+        landmarks_px,
+        gnm_render,
+        create_mask_fn,
+        masking_module,
+        deterministic_seed=mask_seed,
     )
     gnm_recon = generator(torch.cat([gnm_render, masked_input], dim=1))
     gnm_mask = (gnm_render.detach().abs().sum(dim=1, keepdim=True) > 0).float()
@@ -166,6 +239,11 @@ def compute_batch_losses(
     )
     recon_l1 = masked_l1_loss(gnm_recon, images, gnm_mask) + 0.25 * masked_l1_loss(gnm_recon, images)
     recon_grad = masked_gradient_l1_loss(gnm_recon, images, gnm_mask)
+    recon_perceptual = (
+        perceptual_loss_fn(gnm_recon, images, gnm_mask)
+        if (perceptual_loss_fn is not None and perceptual_weight > 0.0)
+        else images.new_zeros(())
+    )
 
     visuals: Dict[str, torch.Tensor] = {
         'images': images,
@@ -202,6 +280,7 @@ def compute_batch_losses(
             + 1.5 * overshoot
             + 0.5 * recon_l1
             + 0.1 * recon_grad
+            + perceptual_weight * recon_perceptual
             + prior_loss
         )
         metrics = {
@@ -212,17 +291,32 @@ def compute_batch_losses(
             'lip_detail': float(lip_detail.item()),
             'overshoot': float(overshoot.item()),
             'recon_l1': float(recon_l1.item()),
+            'perceptual': float(recon_perceptual.item()),
             'prior': float(prior_loss.item()),
         }
         visuals['teacher_renders'] = teacher_render
         return total, metrics, visuals
 
-    # Stage 2: pure self-supervised fine-tuning with zero FLAME teacher.
-    total = 1.0 * recon_l1 + 0.5 * recon_grad + prior_loss
+    # Stage 2: zero-FLAME self-supervised fine-tuning with MediaPipe 2D geometry + perceptual anchor.
+    mp_lm_ndc = pixels_to_ndc(landmarks_68_px)
+    lm_mse = landmark_reprojection_mse(gnm_lm_ndc, mp_lm_ndc, inner_lm_weights)
+    lip_detail = lip_and_eye_detail_loss(gnm_lm_ndc, mp_lm_ndc)
+
+    total = (
+        1.0 * recon_l1
+        + 0.5 * recon_grad
+        + perceptual_weight * recon_perceptual
+        + selfsup_lm_weight * lm_mse
+        + selfsup_lip_weight * lip_detail
+        + prior_loss
+    )
     metrics = {
         'total': float(total.item()),
         'recon_l1': float(recon_l1.item()),
         'recon_grad': float(recon_grad.item()),
+        'perceptual': float(recon_perceptual.item()),
+        'lm_mse': float(lm_mse.item()),
+        'lip_detail': float(lip_detail.item()),
         'prior': float(prior_loss.item()),
     }
     return total, metrics, visuals
@@ -270,6 +364,10 @@ def main() -> None:
     smirk_ckpt = load_torch_checkpoint(args.smirk_checkpoint.resolve())
     generator = load_frozen_smirk_generator(smirk_ckpt, device)
 
+    perceptual_loss_fn: Optional[torch.nn.Module] = None
+    if args.perceptual_weight > 0.0:
+        perceptual_loss_fn = VGGPerceptualLoss().to(device).eval()
+
     if args.resume is not None:
         resume_state = load_torch_checkpoint(args.resume.resolve())
         state_dict = resume_state.get('encoder_state_dict', resume_state)
@@ -310,8 +408,15 @@ def main() -> None:
             param.requires_grad_(False)
         flame_renderer = Renderer().to(device).eval()
 
-    train_dataset = FaceCropDataset(args.data_dir.resolve(), split='train')
-    val_dataset = FaceCropDataset(args.data_dir.resolve(), split='val')
+    replay_dir = args.replay_data_dir.resolve() if args.replay_data_dir is not None else None
+    train_dataset, replay_samples = build_train_dataset(
+        args.data_dir.resolve(),
+        augment=args.augment,
+        replay_dir=replay_dir,
+        replay_max_samples=args.replay_max_samples,
+        seed=args.seed,
+    )
+    val_dataset = FaceCropDataset(args.data_dir.resolve(), split='val', augment=False)
     train_loader = DataLoader(
         train_dataset, batch_size=args.batch_size, shuffle=True, num_workers=args.num_workers, pin_memory=(device.type == 'cuda')
     )
@@ -319,6 +424,7 @@ def main() -> None:
         val_dataset, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers, pin_memory=(device.type == 'cuda')
     )
     landmark_weights = default_landmark_weights(68, device)
+    inner_lm_weights = inner_face_landmark_weights(68, device)
 
     manifest_bytes = (args.data_dir.resolve() / 'manifest.json').read_bytes()
     manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
@@ -331,12 +437,28 @@ def main() -> None:
         'batch_size': args.batch_size,
         'head_lr': args.head_lr,
         'backbone_lr': args.backbone_lr,
+        'lr_schedule': args.lr_schedule,
+        'min_lr_ratio': args.min_lr_ratio,
         'freeze_backbone_epochs': args.freeze_backbone_epochs,
+        'augment': args.augment,
+        'perceptual_weight': args.perceptual_weight,
+        'selfsup_lm_weight': args.selfsup_lm_weight,
+        'selfsup_lip_weight': args.selfsup_lip_weight,
         'train_samples': len(train_dataset),
+        'replay_samples': replay_samples,
         'val_samples': len(val_dataset),
         'device': str(device),
     }
     (output_dir / 'config.json').write_text(json.dumps(config, indent=2) + '\n')
+
+    # Create a single persistent Adam optimizer so head moments are preserved when backbones unfreeze.
+    start_unfrozen = args.freeze_backbone_epochs <= 0
+    encoder.set_backbones_trainable(start_unfrozen)
+    initial_groups = encoder.parameter_groups(args.head_lr, args.backbone_lr)
+    for group in initial_groups:
+        group['base_lr'] = group['lr']
+    optimizer = torch.optim.Adam(initial_groups)
+    backbones_added_to_optimizer = start_unfrozen
 
     best_val_loss = float('inf')
     metrics_file = output_dir / 'metrics.jsonl'
@@ -347,8 +469,17 @@ def main() -> None:
         encoder.train()
         encoder.set_backbones_trainable(backbones_unfrozen)
 
-        if epoch == 1 or epoch == args.freeze_backbone_epochs + 1:
-            optimizer = torch.optim.Adam(encoder.parameter_groups(args.head_lr, args.backbone_lr))
+        if backbones_unfrozen and not backbones_added_to_optimizer:
+            all_groups = encoder.parameter_groups(args.head_lr, args.backbone_lr)
+            if len(all_groups) > 1:
+                backbone_group = dict(all_groups[1])
+                backbone_group['base_lr'] = backbone_group['lr']
+                optimizer.add_param_group(backbone_group)
+            backbones_added_to_optimizer = True
+
+        lr_mult = apply_lr_schedule(
+            optimizer, epoch, args.epochs, args.lr_schedule, args.min_lr_ratio
+        )
 
         train_accum: Dict[str, float] = {}
         train_steps = 0
@@ -363,9 +494,15 @@ def main() -> None:
                 generator,
                 landmark_type,
                 landmark_weights,
+                inner_lm_weights,
                 create_mask,
                 masking_module,
                 device,
+                perceptual_loss_fn=perceptual_loss_fn,
+                perceptual_weight=args.perceptual_weight,
+                selfsup_lm_weight=args.selfsup_lm_weight,
+                selfsup_lip_weight=args.selfsup_lip_weight,
+                mask_seed=None,
                 teacher_encoder=teacher_encoder,
                 flame=flame,
                 flame_renderer=flame_renderer,
@@ -397,9 +534,15 @@ def main() -> None:
                     generator,
                     landmark_type,
                     landmark_weights,
+                    inner_lm_weights,
                     create_mask,
                     masking_module,
                     device,
+                    perceptual_loss_fn=perceptual_loss_fn,
+                    perceptual_weight=args.perceptual_weight,
+                    selfsup_lm_weight=args.selfsup_lm_weight,
+                    selfsup_lip_weight=args.selfsup_lip_weight,
+                    mask_seed=args.seed * 10000 + val_steps,
                     teacher_encoder=teacher_encoder,
                     flame=flame,
                     flame_renderer=flame_renderer,
@@ -438,6 +581,7 @@ def main() -> None:
         record = {
             'epoch': epoch,
             'backbones_unfrozen': backbones_unfrozen,
+            'lr_mult': lr_mult,
             'seconds': time.perf_counter() - epoch_start,
             'train': train_avg,
             'val': val_avg,
@@ -445,9 +589,10 @@ def main() -> None:
         with metrics_file.open('a') as handle:
             handle.write(json.dumps(record) + '\n')
         print(
-            f'Epoch {epoch}/{args.epochs} (backbones={"on" if backbones_unfrozen else "frozen"}) '
-            f'train_total={train_avg["total"]:.5f} val_total={val_avg["total"]:.5f} '
-            f'val_recon={val_avg["recon_l1"]:.5f} ({record["seconds"]:.1f}s)',
+            f'Epoch {epoch}/{args.epochs} (backbones={"on" if backbones_unfrozen else "frozen"}, '
+            f'lr_mult={lr_mult:.3f}) train_total={train_avg["total"]:.5f} '
+            f'val_total={val_avg["total"]:.5f} val_recon={val_avg["recon_l1"]:.5f} '
+            f'({record["seconds"]:.1f}s)',
             flush=True,
         )
 

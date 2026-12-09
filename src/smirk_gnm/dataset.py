@@ -1,9 +1,9 @@
-"""Dataset loader and standalone GNM masking helper for GNMEncoder training."""
+"""Dataset loader, MediaPipe-to-68 mapping, augmentation, and standalone GNM masking."""
 from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -13,13 +13,76 @@ from torch.utils.data import Dataset
 
 from smirk_gnm.constants import SMIRK_IMAGE_SIZE
 
+# Canonical MediaPipe FaceMesh (468/478-point) indices matching the iBUG 68-landmark layout:
+# 0..16 jaw contour, 17..26 eyebrows, 27..35 nose, 36..47 eyes, 48..59 outer lips, 60..67 inner lips.
+MEDIAPIPE_TO_68: Tuple[int, ...] = (
+    # Jaw contour (0..16)
+    162, 234, 93, 58, 172, 136, 149, 148, 152, 377, 378, 365, 397, 288, 323, 454, 389,
+    # Eyebrows (17..26)
+    71, 63, 105, 66, 107, 336, 296, 334, 293, 301,
+    # Nose bridge & base (27..35)
+    168, 197, 5, 4, 75, 97, 2, 326, 305,
+    # Left & right eyes (36..47)
+    33, 160, 158, 133, 153, 144, 362, 385, 387, 263, 373, 380,
+    # Outer lips (48..59)
+    61, 39, 37, 0, 267, 269, 291, 405, 314, 17, 84, 181,
+    # Inner lips (60..67)
+    78, 82, 13, 312, 308, 317, 14, 87,
+)
+
+# Exact left/right mirror permutation for standard 68-point iBUG/FAN landmarks under horizontal flip.
+IBUG68_FLIP_PERMUTATION: Tuple[int, ...] = (
+    # Jaw contour (0..16)
+    16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0,
+    # Eyebrows (17..26)
+    26, 25, 24, 23, 22, 21, 20, 19, 18, 17,
+    # Nose bridge (27..30) and nose base (31..35)
+    27, 28, 29, 30, 35, 34, 33, 32, 31,
+    # Eyes (36..47)
+    45, 44, 43, 42, 47, 46, 39, 38, 37, 36, 41, 40,
+    # Outer lips (48..59)
+    54, 53, 52, 51, 50, 49, 48, 59, 58, 57, 56, 55,
+    # Inner lips (60..67)
+    64, 63, 62, 61, 60, 67, 66, 65,
+)
+
+
+def mediapipe_to_68(landmarks_px: np.ndarray) -> np.ndarray:
+    """Extract standard 68-point facial landmarks from MediaPipe 468/478-point coordinates."""
+    pts = np.asarray(landmarks_px, dtype=np.float32)
+    if pts.shape[0] == 68:
+        return pts[:, :2].copy()
+    if pts.shape[0] < 468:
+        raise ValueError(f'Expected 68 or >=468 landmarks, got shape {pts.shape}')
+    return pts[list(MEDIAPIPE_TO_68), :2].copy()
+
+
+def flip_landmarks_68_horizontal(
+    landmarks_68_px: np.ndarray,
+    image_size: int = SMIRK_IMAGE_SIZE,
+) -> np.ndarray:
+    """Mirror 68-point pixel coordinates horizontally and swap left/right anatomical indices."""
+    flipped = np.asarray(landmarks_68_px, dtype=np.float32).copy()
+    flipped[:, 0] = (image_size - 1.0) - flipped[:, 0]
+    return flipped[list(IBUG68_FLIP_PERMUTATION)]
+
 
 class FaceCropDataset(Dataset):
     """Loads preprocessed 224x224 face crops and 2D MediaPipe landmarks from a manifest."""
 
-    def __init__(self, data_dir: Path, split: str = 'train') -> None:
+    def __init__(
+        self,
+        data_dir: Path,
+        split: str = 'train',
+        augment: bool = False,
+        hflip_prob: float = 0.5,
+        color_jitter: float = 0.08,
+    ) -> None:
         """Initialize dataset from ``<data_dir>/manifest.json`` for ``train`` or ``val`` split."""
         self.data_dir = Path(data_dir)
+        self.augment = augment
+        self.hflip_prob = hflip_prob
+        self.color_jitter = color_jitter
         manifest_path = self.data_dir / 'manifest.json'
         if not manifest_path.is_file():
             raise FileNotFoundError(
@@ -35,17 +98,33 @@ class FaceCropDataset(Dataset):
         return len(self.records)
 
     def __getitem__(self, index: int) -> Dict[str, Any]:
-        """Return ``image`` ``(3, 224, 224)`` in ``[0, 1]`` and ``landmarks_px`` ``(K, 2)``."""
+        """Return ``image`` ``(3, 224, 224)`` in ``[0, 1]``, ``landmarks_px``, and ``landmarks_68_px``."""
         record = self.records[index]
         img_path = self.data_dir / record['crop']
         lm_path = self.data_dir / record['landmarks']
 
         pixels = np.array(Image.open(img_path).convert('RGB'), dtype=np.float32) / 255.0
+        landmarks_px = np.load(lm_path).astype(np.float32)
+        landmarks_68_px = mediapipe_to_68(landmarks_px)
+
+        if self.augment:
+            if self.hflip_prob > 0.0 and float(torch.rand(())) < self.hflip_prob:
+                pixels = np.ascontiguousarray(pixels[:, ::-1, :])
+                landmarks_px = landmarks_px.copy()
+                landmarks_px[:, 0] = (SMIRK_IMAGE_SIZE - 1.0) - landmarks_px[:, 0]
+                landmarks_68_px = flip_landmarks_68_horizontal(landmarks_68_px, SMIRK_IMAGE_SIZE)
+
+            if self.color_jitter > 0.0:
+                brightness = 1.0 + (float(torch.rand(())) * 2.0 - 1.0) * self.color_jitter
+                contrast = 1.0 + (float(torch.rand(())) * 2.0 - 1.0) * self.color_jitter
+                mean_rgb = pixels.mean(axis=(0, 1), keepdims=True)
+                pixels = np.clip((pixels - mean_rgb) * contrast + mean_rgb * brightness, 0.0, 1.0)
+
         image = torch.from_numpy(pixels).permute(2, 0, 1)
-        landmarks_px = torch.from_numpy(np.load(lm_path).astype(np.float32))
         return {
             'image': image,
-            'landmarks_px': landmarks_px,
+            'landmarks_px': torch.from_numpy(landmarks_px),
+            'landmarks_68_px': torch.from_numpy(landmarks_68_px),
             'name': record['name'],
         }
 
@@ -62,11 +141,13 @@ def build_gnm_masked_input(
     create_mask_fn: Any,
     masking_module: Any,
     sparse_point_ratio: float = 0.01,
+    deterministic_seed: Optional[int] = None,
 ) -> Tensor:
     """Build SMIRK translator's masked-photo input using only GNM's render and 2D landmarks.
 
     Zero FLAME dependency: samples sparse appearance hint pixels uniformly inside
     GNM's rendered face silhouette instead of FLAME triangle probabilities.
+    Pass ``deterministic_seed`` during validation/evaluation so metrics are noise-free.
     """
     batch_size, _, height, width = images.shape
     device = images.device
@@ -80,7 +161,12 @@ def build_gnm_masked_input(
     render_mask = (rendered_gnm.detach().abs().sum(dim=1, keepdim=True) > 0).float()
 
     # Sample sparse RGB hint pixels strictly inside GNM's rendered face region.
-    rand_mask = (torch.rand((batch_size, 1, height, width), device=device) < sparse_point_ratio).float()
-    point_mask = rand_mask * render_mask
+    if deterministic_seed is not None:
+        generator = torch.Generator(device=device)
+        generator.manual_seed(int(deterministic_seed))
+        rand_vals = torch.rand((batch_size, 1, height, width), device=device, generator=generator)
+    else:
+        rand_vals = torch.rand((batch_size, 1, height, width), device=device)
+    point_mask = (rand_vals < sparse_point_ratio).float() * render_mask
 
     return masking_module.masking(images, hull_mask, images * point_mask, 10, rendered_mask=render_mask)

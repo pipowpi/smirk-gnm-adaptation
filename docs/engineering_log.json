@@ -180,10 +180,19 @@
       "id": "STEP-015",
       "date": "2026-12-09",
       "type": "milestone",
-      "commit": "next",
+      "commit": "ba2b778",
       "ref": "feat/gnm-encoder-training",
       "summary": "Completed 15-epoch Stage 1 20k CelebA+FFHQ run (19,938 valid faces; Ep 15 best val_total=0.06941 [-9.0%], val_render_l1=0.02759 [-16.7%], val_lm_mse=0.00042 [-16.0%], val_lip_detail=0.00017 [-15.0%], val_overshoot=0.00232 [-22.4%], val_recon=0.05781), archived curated figures, and updated stage2_selfsup_feed.json to resume from stage1_teacher_celeba_ffhq_20k/best.pt.",
       "reason": "Promoted the stronger 20k mixed-dataset checkpoint as the Stage 2 warm-start after confirming substantial geometric and visual gains."
+    },
+    {
+      "id": "STEP-016",
+      "date": "2026-12-09",
+      "type": "feature",
+      "commit": "next",
+      "ref": "feat/gnm-encoder-training",
+      "summary": "Added scripts/eval_encoder.py (silhouette IoU, render L1, MediaPipe inner-face NME, PSNR/SSIM, latency vs SMIRK-FLAME) and upgraded train_encoder.py with deterministic validation masking, persistent Adam + cosine LR decay, horizontal-flip/color-jitter augmentation, dataset replay mixing, and Stage 2 MediaPipe 2D landmark + frozen VGG16 perceptual losses.",
+      "reason": "Red-team review identified missing quantitative Phase 2 evaluation, noisy validation masking, Adam moment reset on unfreeze, and lack of geometric/perceptual anchors in Stage 2 self-supervised training."
     }
   ],
   "bugs": [
@@ -292,8 +301,17 @@
       "symptom": "Missing package \"datasets\" when running make prep-celeba-ffhq even though Hugging Face datasets was installed in smirk-gnm.",
       "root_cause": "Makefile RUN_ENV put SMIRK_REPO on PYTHONPATH before site-packages, so upstream SMIRK's top-level datasets/ directory shadowed Hugging Face datasets and caused ImportError on load_dataset.",
       "fix": "Scoped download_celeba.py PYTHONPATH to src only in Makefile prep targets and stripped SMIRK datasets/ shadowing entries in scripts/download_celeba.py while surfacing the real ImportError.",
-      "commit": "next",
+      "commit": "bde946a",
       "regression_test": "make prep-celeba-ffhq"
+    },
+    {
+      "id": "BUG-013",
+      "date": "2026-12-09",
+      "symptom": "Validation metrics had Monte Carlo noise from random sparse masking, and unfreezing backbones wiped head Adam optimizer moments.",
+      "root_cause": "build_gnm_masked_input() used unseeded torch.rand() during val, and train_encoder.py re-instantiated torch.optim.Adam() at epoch == freeze_backbone_epochs + 1.",
+      "fix": "Added deterministic_seed support to build_gnm_masked_input() for val/eval and switched train_encoder.py to a persistent Adam optimizer with add_param_group() and cosine LR decay.",
+      "commit": "next",
+      "regression_test": "tests/test_runtime_and_imports.py"
     }
   ]
 }

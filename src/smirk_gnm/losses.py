@@ -1,9 +1,11 @@
 """Differentiable loss functions for two-stage GNMEncoder training."""
 from __future__ import annotations
 
-from typing import Optional
+from typing import Optional, Sequence
 
 import torch
+import torch.nn as nn
+import torch.nn.functional as F
 from torch import Tensor
 
 from smirk_gnm.constants import SMIRK_IMAGE_SIZE
@@ -51,7 +53,8 @@ def landmark_reprojection_mse(
     sq_err = (pred_ndc - target_ndc).square().sum(dim=-1)
     if weights is None:
         return sq_err.mean()
-    return (sq_err * weights).mean()
+    weight_sum = weights.sum().clamp_min(1e-8)
+    return ((sq_err * weights).sum(dim=-1) / weight_sum).mean()
 
 
 def lip_and_eye_detail_loss(pred_ndc: Tensor, target_ndc: Tensor) -> Tensor:
@@ -113,6 +116,20 @@ def default_landmark_weights(num_landmarks: int, device: torch.device) -> Tensor
     return weights
 
 
+def inner_face_landmark_weights(num_landmarks: int, device: torch.device) -> Tensor:
+    """Weight stable inner-face landmarks (17..67) for zero-FLAME MediaPipe supervision.
+
+    Zeros out the sliding jawline contour (0..16) so 2D MediaPipe supervision anchors
+    brows, nose, eyes, and lips without fighting pose-dependent contour shifts.
+    """
+    weights = torch.ones(num_landmarks, device=device)
+    if num_landmarks == 68:
+        weights[:17] = 0.0
+        weights[36:48] = 2.0
+        weights[48:68] = 3.0
+    return weights
+
+
 def gnm_parameter_prior(
     identity: Tensor,
     expression: Tensor,
@@ -129,3 +146,37 @@ def gnm_parameter_prior(
         + expression_weight * expression.square().mean()
         + rotation_weight * head_rot.square().mean()
     )
+
+
+class VGGPerceptualLoss(nn.Module):
+    """Frozen multi-scale VGG16 perceptual L1 loss for self-supervised Stage 2 training."""
+
+    def __init__(self, layer_indices: Sequence[int] = (3, 8, 15)) -> None:
+        """Load pretrained ImageNet VGG16 feature slices (relu1_2, relu2_2, relu3_3)."""
+        super().__init__()
+        from torchvision.models import VGG16_Weights, vgg16
+
+        features = vgg16(weights=VGG16_Weights.DEFAULT).features
+        max_idx = max(layer_indices) + 1
+        self.backbone = nn.Sequential(*list(features.children())[:max_idx]).eval()
+        for param in self.backbone.parameters():
+            param.requires_grad_(False)
+        self.layer_indices = tuple(layer_indices)
+        self.register_buffer('mean', torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
+        self.register_buffer('std', torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
+
+    def forward(self, pred: Tensor, target: Tensor, mask: Optional[Tensor] = None) -> Tensor:
+        """Compute multi-scale VGG feature L1 distance on ``(B, 3, H, W)`` images in ``[0, 1]``."""
+        if mask is not None:
+            pred = pred * mask + target * (1.0 - mask)
+        x_pred = (pred - self.mean) / self.std
+        x_target = (target - self.mean) / self.std
+
+        loss = pred.new_zeros(())
+        for idx, layer in enumerate(self.backbone):
+            x_pred = layer(x_pred)
+            with torch.no_grad():
+                x_target = layer(x_target)
+            if idx in self.layer_indices:
+                loss = loss + F.l1_loss(x_pred, x_target)
+        return loss / len(self.layer_indices)

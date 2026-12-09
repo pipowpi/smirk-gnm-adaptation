@@ -1,4 +1,4 @@
-.PHONY: install test prep-celeba prep-celeba-ffhq stage1 stage1-v2 stage1-20k stage2 demo
+.PHONY: install test prep-celeba prep-celeba-ffhq stage1 stage1-v2 stage1-20k stage2 eval demo
 
 PYTHON ?= python
 GPU ?= 0
@@ -54,6 +54,16 @@ stage2:
 	CUDA_VISIBLE_DEVICES=$(GPU) $(PYTHON) -u scripts/train_encoder.py \
 		--config configs/experiments/stage2_selfsup_feed.json \
 		2>&1 | tee "$$OUTPUT_ROOT/stage2_selfsup_feed/train.log"
+
+eval:
+	@$(RUN_ENV) && \
+	CUDA_VISIBLE_DEVICES=$(GPU) $(PYTHON) -u scripts/eval_encoder.py \
+		--data-dir "$$DATA_ROOT/processed/celeba_ffhq_20k_v1" \
+		--split val --max-samples 300 \
+		--checkpoints \
+			"$$OUTPUT_ROOT/stage1_teacher_celeba_5k_v2/best.pt" \
+			"$$OUTPUT_ROOT/stage1_teacher_celeba_ffhq_20k/best.pt" \
+		--out-json "$$OUTPUT_ROOT/eval_stage1_ablation.json"
 
 demo:
 	@$(RUN_ENV) && \

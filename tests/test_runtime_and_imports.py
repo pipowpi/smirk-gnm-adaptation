@@ -122,6 +122,41 @@ class TestRuntimeHelpers(unittest.TestCase):
             self.assertIn('SMIRK_REPO', str(ctx.exception))
             self.assertIn('FLAME_MODEL', str(ctx.exception))
 
+    def test_mediapipe_68_mapping_and_flip_involution(self) -> None:
+        from smirk_gnm.dataset import (
+            IBUG68_FLIP_PERMUTATION,
+            MEDIAPIPE_TO_68,
+            flip_landmarks_68_horizontal,
+            mediapipe_to_68,
+        )
+
+        self.assertEqual(len(MEDIAPIPE_TO_68), 68)
+        self.assertTrue(all(0 <= idx < 468 for idx in MEDIAPIPE_TO_68))
+        self.assertEqual(len(IBUG68_FLIP_PERMUTATION), 68)
+        self.assertEqual(sorted(IBUG68_FLIP_PERMUTATION), list(range(68)))
+        for idx, mapped in enumerate(IBUG68_FLIP_PERMUTATION):
+            self.assertEqual(IBUG68_FLIP_PERMUTATION[mapped], idx)
+
+        pts_478 = np.arange(478 * 2, dtype=np.float32).reshape(478, 2)
+        pts_68 = mediapipe_to_68(pts_478)
+        self.assertEqual(pts_68.shape, (68, 2))
+        double_flipped = flip_landmarks_68_horizontal(flip_landmarks_68_horizontal(pts_68))
+        np.testing.assert_allclose(double_flipped, pts_68, atol=1e-5)
+
+    def test_inner_landmark_weights_and_weighted_mse(self) -> None:
+        from smirk_gnm.losses import inner_face_landmark_weights, landmark_reprojection_mse
+
+        weights = inner_face_landmark_weights(68, torch.device('cpu'))
+        self.assertEqual(float(weights[:17].sum()), 0.0)
+        self.assertGreater(float(weights[48:68].mean()), float(weights[17:36].mean()))
+
+        pred = torch.zeros((2, 68, 2))
+        target = torch.zeros((2, 68, 2))
+        pred[:, :17] = 5.0
+        self.assertAlmostEqual(float(landmark_reprojection_mse(pred, target, weights)), 0.0, places=6)
+        pred_all = torch.ones((2, 68, 2))
+        self.assertAlmostEqual(float(landmark_reprojection_mse(pred_all, target, weights)), 2.0, places=5)
+
 
 if __name__ == '__main__':
     unittest.main()
