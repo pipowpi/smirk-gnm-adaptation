@@ -189,10 +189,19 @@
       "id": "STEP-016",
       "date": "2026-12-09",
       "type": "feature",
-      "commit": "next",
+      "commit": "80b74db",
       "ref": "feat/gnm-encoder-training",
       "summary": "Added scripts/eval_encoder.py (silhouette IoU, render L1, MediaPipe inner-face NME, PSNR/SSIM, latency vs SMIRK-FLAME) and upgraded train_encoder.py with deterministic validation masking, persistent Adam + cosine LR decay, horizontal-flip/color-jitter augmentation, dataset replay mixing, and Stage 2 MediaPipe 2D landmark + frozen VGG16 perceptual losses.",
       "reason": "Red-team review identified missing quantitative Phase 2 evaluation, noisy validation masking, Adam moment reset on unfreeze, and lack of geometric/perceptual anchors in Stage 2 self-supervised training."
+    },
+    {
+      "id": "STEP-017",
+      "date": "2026-12-09",
+      "type": "milestone",
+      "commit": "next",
+      "ref": "feat/gnm-encoder-training",
+      "summary": "Signed off Phase 2 Stage 1 quantitatively via make eval (300 held-out celeba_ffhq_20k_v1 val images, 27/27 unit tests passing): stage1_teacher_celeba_ffhq_20k achieved 0.9632 silhouette IoU, 0.02956 render L1 (-30.2% vs 5k_v2), 0.0445 MediaPipe inner-face NME (vs SMIRK-FLAME 0.0438), 0.04943 face recon L1, 25.32 dB PSNR, 0.9670 SSIM, and 7.54 ms/img latency (-11.7% vs SMIRK-FLAME 8.54 ms/img).",
+      "reason": "Establish a verified quantitative Phase 2 Stage 1 baseline against SMIRK-FLAME before entering Stage 2 zero-FLAME self-supervised expressive fine-tuning."
     }
   ],
   "bugs": [
@@ -310,7 +319,7 @@
       "symptom": "Validation metrics had Monte Carlo noise from random sparse masking, and unfreezing backbones wiped head Adam optimizer moments.",
       "root_cause": "build_gnm_masked_input() used unseeded torch.rand() during val, and train_encoder.py re-instantiated torch.optim.Adam() at epoch == freeze_backbone_epochs + 1.",
       "fix": "Added deterministic_seed support to build_gnm_masked_input() for val/eval and switched train_encoder.py to a persistent Adam optimizer with add_param_group() and cosine LR decay.",
-      "commit": "next",
+      "commit": "80b74db",
       "regression_test": "tests/test_runtime_and_imports.py"
     }
   ]
