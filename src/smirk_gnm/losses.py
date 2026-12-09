@@ -117,14 +117,16 @@ def default_landmark_weights(num_landmarks: int, device: torch.device) -> Tensor
 
 
 def inner_face_landmark_weights(num_landmarks: int, device: torch.device) -> Tensor:
-    """Weight stable inner-face landmarks (17..67) for zero-FLAME MediaPipe supervision.
+    """Weight well-aligned facial landmarks (27..67) for zero-FLAME MediaPipe supervision.
 
-    Zeros out the sliding jawline contour (0..16) so 2D MediaPipe supervision anchors
-    brows, nose, eyes, and lips without fighting pose-dependent contour shifts.
+    Zeros out the sliding jawline contour (0..16) and MediaPipe-offset eyebrows (17..26,
+    verified at ~0.081 NME even on baseline SMIRK-FLAME) so Stage 2 anchors nose (0.5),
+    eyes (2.0), and lips (3.0) without pulling brows off SmirkGenerator's shading manifold.
     """
     weights = torch.ones(num_landmarks, device=device)
     if num_landmarks == 68:
-        weights[:17] = 0.0
+        weights[:27] = 0.0
+        weights[27:36] = 0.5
         weights[36:48] = 2.0
         weights[48:68] = 3.0
     return weights

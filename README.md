@@ -148,15 +148,15 @@ Trained `GNMEncoder` (170 head identity, 350 facial expression, 6 pose/camera) f
 
 Stage 1 v2 added outer-lip curvature/gap loss (`4.0`), a 3x mouth-ROI shading boost, silhouette overshoot penalty (`1.5`), stronger jaw contour weights (`0.75`), and relaxed identity/expression priors (`3e-5`). Scaling to 20k CelebA + FFHQ-256 with identical hyperparameters reduced every geometric validation metric by **15%–22%** (`val_total` `-9.0%`, `val_render_l1` `-16.7%`, `val_lm_mse` `-16.0%`, `val_lip_detail` `-15.0%`, `val_overshoot` `-22.4%`) and visibly sharpened both unseen validation faces and zero-FLAME extreme-frown inference (`test_image1`).
 
-**Head-to-head quantitative benchmark vs. baseline SMIRK-FLAME** (`scripts/eval_encoder.py` on 300 held-out `celeba_ffhq_20k_v1` `val` images, deterministic sparse masking, RTX 2080 Ti):
+**Head-to-head quantitative benchmark vs. baseline SMIRK-FLAME** (`scripts/eval_encoder.py` on 300 held-out `celeba_ffhq_20k_v1` `val` images, deterministic sparse masking, local `11x11` SSIM, isolated GPU model+renderer latency, RTX 2080 Ti):
 
-| Model | Sil. IoU (vs FLAME) | Render L1 | Inner NME (MP) | Face Recon L1 | PSNR (dB) | SSIM | Latency (ms/img) |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| SMIRK-FLAME (baseline) | `1.0000` (ref) | `0.00000` (ref) | `0.0438` | `0.04978` | `25.31` | `0.9668` | `8.54` |
-| `stage1_teacher_celeba_5k_v2` | `0.9488` | `0.04234` | `0.0465` | `0.05064` | `25.13` | `0.9655` | `7.32` |
-| **`stage1_teacher_celeba_ffhq_20k`** | **`0.9632`** | **`0.02956`** | **`0.0445`** | **`0.04943`** | **`25.32`** | **`0.9670`** | **`7.54`** |
+| Model | Sil. IoU | Render L1 | Inner NME | Face L1 | Mouth L1 | PSNR (dB) | SSIM (11x11) | GPU ms/img |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| SMIRK-FLAME (baseline) | `1.0000` (ref) | `0.00000` (ref) | `0.0438` | `0.05022` | `0.05110` | `25.27` | `0.8391` | `3.70` |
+| `stage1_teacher_celeba_5k_v2` | `0.9488` | `0.04234` | `0.0465` | `0.05036` | `0.05234` | `25.17` | `0.8353` | `2.94` |
+| **`stage1_teacher_celeba_ffhq_20k`** | **`0.9632`** | **`0.02956`** | **`0.0445`** | **`0.04946`** | **`0.05133`** | **`25.32`** | **`0.8394`** | **`3.57`** |
 
-On unseen in-the-wild faces, Stage 1 20k matches Phase 1's per-image silhouette ceiling (`0.9632` IoU) and reaches parity with baseline SMIRK-FLAME on MediaPipe inner-face NME (`0.0445` vs. `0.0438`), PSNR (`25.32` vs. `25.31` dB), and SSIM (`0.9670` vs. `0.9668`), while running **11.7% faster** (`7.54 ms` vs. `8.54 ms`/img) with zero FLAME at inference.
+On unseen in-the-wild faces, Stage 1 20k matches Phase 1's per-image silhouette ceiling (`0.9632` IoU) and reaches parity with baseline SMIRK-FLAME on local `11x11` SSIM (`0.8394` vs. `0.8391`), Mouth-ROI L1 (`0.05133` vs. `0.05110`), and Eyes NME (`0.0226` vs. `0.0249`), while running slightly faster on GPU (`3.57 ms` vs. `3.70 ms`/img) with zero FLAME at inference. Per-region MediaPipe NME auditing also exposed a systematic eyebrow offset (`0.0808` even on SMIRK-FLAME), so Stage 2 zeros brow landmark weights (`0..26`) and supervises eyes and lips cleanly.
 
 **Unseen CelebA + FFHQ validation grid (Stage 1 20k, Epoch 15)** (Input, FLAME teacher render, GNM `hockey_mask` render, frozen `SmirkGenerator` reconstruction):
 

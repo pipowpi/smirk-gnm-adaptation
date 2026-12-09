@@ -147,12 +147,12 @@ class TestRuntimeHelpers(unittest.TestCase):
         from smirk_gnm.losses import inner_face_landmark_weights, landmark_reprojection_mse
 
         weights = inner_face_landmark_weights(68, torch.device('cpu'))
-        self.assertEqual(float(weights[:17].sum()), 0.0)
-        self.assertGreater(float(weights[48:68].mean()), float(weights[17:36].mean()))
+        self.assertEqual(float(weights[:27].sum()), 0.0)
+        self.assertGreater(float(weights[48:68].mean()), float(weights[27:36].mean()))
 
         pred = torch.zeros((2, 68, 2))
         target = torch.zeros((2, 68, 2))
-        pred[:, :17] = 5.0
+        pred[:, :27] = 5.0
         self.assertAlmostEqual(float(landmark_reprojection_mse(pred, target, weights)), 0.0, places=6)
         pred_all = torch.ones((2, 68, 2))
         self.assertAlmostEqual(float(landmark_reprojection_mse(pred_all, target, weights)), 2.0, places=5)
