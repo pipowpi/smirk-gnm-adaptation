@@ -220,6 +220,15 @@
       "ref": "feat/gnm-encoder-training",
       "summary": "Added scripts/extract_feed_frames.py (uniform FEED video frame sampler skipping tongue_* by default with resumable Google Drive folder streaming + --delete-raw cleanup), added --freeze-shape and --stage1-anchor-weight (zero-FLAME Stage 1 identity/camera anchor) to scripts/train_encoder.py, updated configs/experiments/stage2_selfsup_feed.json, and added stdlib regression tests.",
       "reason": "Prepare Stage 2 zero-FLAME expressive fine-tuning on FEED without storing 135 GB of raw MP4s and prevent identity-expression entanglement or camera drift on 17 subjects."
+    },
+    {
+      "id": "STEP-020",
+      "date": "2026-12-09",
+      "type": "experiment",
+      "commit": "next",
+      "ref": "feat/gnm-encoder-training",
+      "summary": "Rebalanced Stage 2 loss weights in configs/experiments/stage2_selfsup_feed.json (perceptual_weight 0.15->0.08, selfsup_lm_weight 2.0->3.5, selfsup_lip_weight 3.0->6.0, stage1_anchor_weight 0.05->0.25) based on 1-epoch FEED 2-subject smoke-test loss-scale audit (unseen FEED outer/inner lip NME improved 0.0676->0.0482 and 0.0577->0.0422).",
+      "reason": "Reduce VGG perceptual dominance (38% of gradient) while strengthening MediaPipe lip/eye geometry and Stage 1 anchor before the 9-subject full Stage 2 run."
     }
   ],
   "bugs": [
@@ -355,7 +364,7 @@
       "symptom": "gdown failed with unrecognized argument --remaining-ok and treated FEED ID_1.zip file URLs as Google Drive folders.",
       "root_cause": "FEED subjects are shared as individual Drive zip files (/file/d/<id>/view) rather than folders, and the installed gdown CLI does not support --remaining-ok.",
       "fix": "Updated scripts/extract_feed_frames.py with parse_gdrive_url() to detect file vs folder links, removed --remaining-ok, and added selective zip/tar unpacking (skipping tongue_* videos and deleting the archive immediately).",
-      "commit": "next",
+      "commit": "d55f23d",
       "regression_test": "tests/test_extract_feed_frames.py"
     }
   ]
