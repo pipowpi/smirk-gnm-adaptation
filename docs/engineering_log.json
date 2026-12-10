@@ -270,10 +270,19 @@
       "id": "STEP-025",
       "date": "2026-12-09",
       "type": "feature",
-      "commit": "next",
+      "commit": "ce1ddde",
       "ref": "feat/gnm-encoder-training",
       "summary": "Implemented SMIRK-style GNM vertex pixel transfer (transfer_sparse_face_pixels and build_gnm_transferred_masked_input in src/smirk_gnm/dataset.py), fixed FEED expression template bank builder (scripts/build_expression_bank.py), fixed-bank + frozen-anchor cycle consistency in scripts/train_encoder.py (--cycle-bank), calibrated config configs/experiments/stage2_selfsup_smirk_cycle.json (cycle_weight=0.002, 8k CelebA+FFHQ replay), and unit tests (tests/test_pixel_transfer.py).",
       "reason": "Fix BUG-016 self-rolled cycle collapse and ghosting artifacts by sampling fixed extreme FEED expression templates (with 10% zero-expression templates and frozen-anchor fallback), warping sparse hint pixels across deformed GNM vertices, and calibrating cycle_weight to 0.002."
+    },
+    {
+      "id": "STEP-026",
+      "date": "2026-12-09",
+      "type": "milestone",
+      "commit": "ea066ee",
+      "ref": "feat/gnm-encoder-training",
+      "summary": "Completed 15-epoch Stage 1 expressive run stage1_teacher_expressive (GPU 0, feed_v1 + 8k celeba_ffhq_20k_v1 replay, freeze_expression_backbone=true, augment=true, brow_detail_weight=3.0): Ep 1 train_total=0.13381 val_total=0.10576 val_recon=0.04837 val_rl1=0.05755 val_lip=0.00049 val_brow=0.00045 replay_recon=0.05972 replay_lm=0.00099 (312.7s) -> Ep 15 (best) train_total=0.06881 val_total=0.06888 val_recon=0.04550 val_rl1=0.02934 (-49.0%), val_lip=0.00019 (-61.2%), val_brow=0.00011 (-75.6%), replay_recon=0.05681, replay_lm=0.00032 (376.0s). Outperformed stage1_teacher_celeba_ffhq_20k on CelebA+FFHQ replay_recon (0.05681 vs 0.05781) and replay_lm (0.00032 vs 0.00042) with near-zero train/val gap on unseen FEED subjects.",
+      "reason": "Validate expressive Stage 1 warm-start with frozen SMIRK expression backbone and shift-invariant brow supervision before chaining Stage 2."
     }
   ],
   "bugs": [
@@ -418,7 +427,7 @@
       "symptom": "stage2_selfsup_cycle degraded val_recon (0.04468->0.05578), val_lm (0.00139->0.00214), and val_lip (0.00040->0.00092) compared to stage2_selfsup_feed while val_cyc collapsed from 12.75341 to 1.49354.",
       "root_cause": "Raw MSE across 350 GNM expression dims started at 12.75, so cycle_weight=0.05 contributed 0.638 (over 10x larger than val_recon). Because expr_target was rolled from the encoder own detached predictions without vertex pixel transfer, the dominant cycle loss rewarded shrinking expression vector norms globally to reduce MSE.",
       "fix": "Implemented fixed FEED expression template bank (--cycle-bank via scripts/build_expression_bank.py) with frozen anchor_encoder fallback, GNM vertex pixel transfer (transfer_sparse_face_pixels), 10% zero-expression templates, and calibrated cycle_weight=0.002 in stage2_selfsup_smirk_cycle.json.",
-      "commit": "next",
+      "commit": "ce1ddde",
       "regression_test": "tests/test_pixel_transfer.py"
     }
   ]
