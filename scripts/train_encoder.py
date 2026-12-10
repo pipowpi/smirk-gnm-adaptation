@@ -127,6 +127,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--cycle-weight', type=float, default=cfg.get('cycle_weight', 0.0), help='Weight for zero-FLAME expression-cycle consistency in Stage 2')
     parser.add_argument('--cycle-bank', type=Path, default=default_cycle_bank, help='Optional fixed GNM expression template bank (.pt) from build_expression_bank.py')
     parser.add_argument('--stage1-anchor-weight', type=float, default=default_anchor, help='Weight for zero-FLAME Stage 1 identity/camera anchor MSE in Stage 2')
+    parser.add_argument('--expr-prior-weight', type=float, default=cfg.get('expr_prior_weight', 3e-5), help='Gaussian L2 prior weight on GNM expression coefficients (default 3e-5; raise to ~5e-3 to regularize 350-dim Stage 2)')
+    parser.add_argument('--detail-huber-beta', type=float, default=cfg.get('detail_huber_beta', 0.0), help='If > 0, use L2-calibrated Smooth-L1 (Huber) beta in NDC for Stage 2 lip/eye and scrunch detail losses (e.g. 0.02)')
     parser.add_argument('--full-dims', action='store_true', default=cfg.get('full_dims', False), help='Predict all 253/383 GNM dims instead of 170/350 facial subspace')
     parser.add_argument('--device', choices=['cuda', 'cpu'], default=cfg.get('device', 'cuda'))
     parser.add_argument('--seed', type=int, default=cfg.get('seed', 42))
@@ -244,6 +246,8 @@ def compute_batch_losses(
     cycle_bank: Optional[torch.Tensor] = None,
     anchor_encoder: Optional[torch.nn.Module] = None,
     stage1_anchor_weight: float = 0.0,
+    expr_prior_weight: float = 3e-5,
+    detail_huber_beta: float = 0.0,
     mask_seed: Optional[int] = None,
     teacher_encoder: Optional[torch.nn.Module] = None,
     flame: Optional[torch.nn.Module] = None,
@@ -275,7 +279,11 @@ def compute_batch_losses(
     gnm_mask = (gnm_render.detach().abs().sum(dim=1, keepdim=True) > 0).float()
 
     prior_loss = gnm_parameter_prior(
-        params['identity'], params['expression'], params['rotations'], encoder.head_joint
+        params['identity'],
+        params['expression'],
+        params['rotations'],
+        encoder.head_joint,
+        expression_weight=expr_prior_weight,
     )
     recon_l1 = masked_l1_loss(gnm_recon, images, gnm_mask) + 0.25 * masked_l1_loss(gnm_recon, images)
     recon_grad = masked_gradient_l1_loss(gnm_recon, images, gnm_mask)
@@ -356,9 +364,9 @@ def compute_batch_losses(
     # Stage 2: zero-FLAME self-supervised fine-tuning with MediaPipe geometry, cycle consistency, and Stage 1 anchor.
     mp_lm_ndc = pixels_to_ndc(landmarks_68_px)
     lm_mse = landmark_reprojection_mse(gnm_lm_ndc, mp_lm_ndc, inner_lm_weights)
-    lip_detail = lip_and_eye_detail_loss(gnm_lm_ndc, mp_lm_ndc)
+    lip_detail = lip_and_eye_detail_loss(gnm_lm_ndc, mp_lm_ndc, huber_beta=detail_huber_beta)
     brow_detail = brow_detail_loss(gnm_lm_ndc, mp_lm_ndc)
-    scrunch = nose_mouth_scrunch_loss(gnm_lm_ndc, mp_lm_ndc)
+    scrunch = nose_mouth_scrunch_loss(gnm_lm_ndc, mp_lm_ndc, huber_beta=detail_huber_beta)
     anchor_params = None
     anchor_loss = images.new_zeros(())
     if anchor_encoder is not None and (stage1_anchor_weight > 0.0 or (cycle_weight > 0.0 and cycle_bank is None)):
@@ -636,6 +644,8 @@ def main() -> None:
         'cycle_weight': args.cycle_weight,
         'cycle_bank': str(args.cycle_bank.resolve()) if (args.cycle_bank is not None and args.cycle_weight > 0.0) else None,
         'stage1_anchor_weight': args.stage1_anchor_weight,
+        'expr_prior_weight': args.expr_prior_weight,
+        'detail_huber_beta': args.detail_huber_beta,
         'train_samples': len(train_dataset),
         'replay_samples': replay_samples,
         'val_samples': len(val_dataset),
@@ -720,6 +730,8 @@ def main() -> None:
                 cycle_bank=cycle_bank,
                 anchor_encoder=anchor_encoder,
                 stage1_anchor_weight=args.stage1_anchor_weight,
+                expr_prior_weight=args.expr_prior_weight,
+                detail_huber_beta=args.detail_huber_beta,
                 mask_seed=None,
                 teacher_encoder=teacher_encoder,
                 flame=flame,
@@ -774,6 +786,8 @@ def main() -> None:
                     cycle_bank=cycle_bank,
                     anchor_encoder=anchor_encoder,
                     stage1_anchor_weight=args.stage1_anchor_weight,
+                expr_prior_weight=args.expr_prior_weight,
+                detail_huber_beta=args.detail_huber_beta,
                     mask_seed=args.seed * 10000 + val_steps,
                     teacher_encoder=teacher_encoder,
                     flame=flame,
@@ -820,6 +834,8 @@ def main() -> None:
                         cycle_bank=cycle_bank,
                         anchor_encoder=anchor_encoder,
                         stage1_anchor_weight=args.stage1_anchor_weight,
+                expr_prior_weight=args.expr_prior_weight,
+                detail_huber_beta=args.detail_huber_beta,
                         mask_seed=args.seed * 20000 + rep_steps,
                         teacher_encoder=teacher_encoder,
                         flame=flame,

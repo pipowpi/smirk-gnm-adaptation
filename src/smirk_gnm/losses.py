@@ -59,19 +59,33 @@ def landmark_reprojection_mse(
     return ((sq_err * weights).sum(dim=-1) / weight_sum).mean()
 
 
-def lip_and_eye_detail_loss(pred_ndc: Tensor, target_ndc: Tensor) -> Tensor:
+def _pair_diff_loss(diff: Tensor, huber_beta: float = 0.0) -> Tensor:
+    """Compute per-point 2D error (squared L2 by default, or L2-calibrated Huber when ``huber_beta > 0``)."""
+    if huber_beta <= 0.0:
+        return diff.square().sum(dim=-1).mean()
+    # Multiply by 2*beta so small errors (|d| <= beta) match d^2 exactly while outliers grow linearly.
+    return (2.0 * huber_beta * F.smooth_l1_loss(diff, torch.zeros_like(diff), beta=huber_beta, reduction='none')).sum(dim=-1).mean()
+
+
+def lip_and_eye_detail_loss(
+    pred_ndc: Tensor,
+    target_ndc: Tensor,
+    huber_beta: float = 0.0,
+) -> Tensor:
     """Supervise inner-lip/eye vertical openings and outer-lip edge curvature in NDC space.
 
     Captures frown/smile lip curvature and mouth opening directly rather than relying
-    solely on independent per-point landmark MSE.
+    solely on independent per-point landmark MSE. When ``huber_beta > 0``, uses
+    L2-calibrated Smooth-L1 so noisy 2D MediaPipe closed-lid/lip outliers cannot
+    corrugate GNM's 350-dim local expression mesh.
     """
     pred_gaps = pred_ndc[:, EYE_LIP_UPPER_IDS] - pred_ndc[:, EYE_LIP_LOWER_IDS]
     target_gaps = target_ndc[:, EYE_LIP_UPPER_IDS] - target_ndc[:, EYE_LIP_LOWER_IDS]
-    gap_loss = (pred_gaps - target_gaps).square().sum(dim=-1).mean()
+    gap_loss = _pair_diff_loss(pred_gaps - target_gaps, huber_beta=huber_beta)
 
     pred_edges = pred_ndc[:, OUTER_LIP_NEXT_IDS] - pred_ndc[:, OUTER_LIP_IDS]
     target_edges = target_ndc[:, OUTER_LIP_NEXT_IDS] - target_ndc[:, OUTER_LIP_IDS]
-    edge_loss = (pred_edges - target_edges).square().sum(dim=-1).mean()
+    edge_loss = _pair_diff_loss(pred_edges - target_edges, huber_beta=huber_beta)
     return gap_loss + edge_loss
 
 
@@ -101,7 +115,11 @@ def brow_detail_loss(pred_ndc: Tensor, target_ndc: Tensor) -> Tensor:
     return pinch_loss + edge_loss + tilt_loss
 
 
-def nose_mouth_scrunch_loss(pred_ndc: Tensor, target_ndc: Tensor) -> Tensor:
+def nose_mouth_scrunch_loss(
+    pred_ndc: Tensor,
+    target_ndc: Tensor,
+    huber_beta: float = 0.0,
+) -> Tensor:
     """Supervise translation-invariant nose-to-lip scrunch, nostril flare, and mouth-corner drop.
 
     Targets mid/lower-face expression cues (scowls, disgust, sneers) that sparse
@@ -111,16 +129,16 @@ def nose_mouth_scrunch_loss(pred_ndc: Tensor, target_ndc: Tensor) -> Tensor:
     # Nose-base to upper-lip vertical/2D compression: (32->50, 33->51, 34->52).
     pred_scrunch = pred_ndc[:, [50, 51, 52]] - pred_ndc[:, [32, 33, 34]]
     target_scrunch = target_ndc[:, [50, 51, 52]] - target_ndc[:, [32, 33, 34]]
-    scrunch_loss = (pred_scrunch - target_scrunch).square().sum(dim=-1).mean()
+    scrunch_loss = _pair_diff_loss(pred_scrunch - target_scrunch, huber_beta=huber_beta)
 
     # Nostril flare width (35 - 31) and mouth-corner vectors relative to nose tip (48 - 30, 54 - 30).
     pred_flare = pred_ndc[:, 35] - pred_ndc[:, 31]
     target_flare = target_ndc[:, 35] - target_ndc[:, 31]
-    flare_loss = (pred_flare - target_flare).square().sum(dim=-1).mean()
+    flare_loss = _pair_diff_loss(pred_flare - target_flare, huber_beta=huber_beta)
 
     pred_corners = pred_ndc[:, [48, 54]] - pred_ndc[:, [30, 30]]
     target_corners = target_ndc[:, [48, 54]] - target_ndc[:, [30, 30]]
-    corner_loss = (pred_corners - target_corners).square().sum(dim=-1).mean()
+    corner_loss = _pair_diff_loss(pred_corners - target_corners, huber_beta=huber_beta)
     return scrunch_loss + flare_loss + corner_loss
 
 
