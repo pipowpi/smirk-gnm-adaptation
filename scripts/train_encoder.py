@@ -43,6 +43,7 @@ from smirk_gnm.losses import (
     DINOv2SemanticLoss,
     VGGPerceptualLoss,
     brow_detail_loss,
+    build_midface_roi_mask_batch,
     build_mouth_roi_mask_batch,
     default_landmark_weights,
     gnm_parameter_prior,
@@ -118,6 +119,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--selfsup-lip-weight', type=float, default=cfg.get('selfsup_lip_weight', 3.0), help='Weight for MediaPipe lip/eye detail loss in Stage 2')
     parser.add_argument('--brow-detail-weight', type=float, default=cfg.get('brow_detail_weight', 0.0), help='Weight for translation-invariant brow furrow/tilt detail loss')
     parser.add_argument('--scrunch-weight', type=float, default=cfg.get('scrunch_weight', 0.0), help='Weight for translation-invariant nose-to-lip scrunch, nostril flare, and mouth-corner loss')
+    parser.add_argument('--render-grad-weight', type=float, default=cfg.get('render_grad_weight', 0.5), help='Weight for Stage 1 spatial clay-render gradient L1 (shading creases)')
+    parser.add_argument('--midface-roi-boost', type=float, default=cfg.get('midface_roi_boost', 0.0), help='Extra Stage 1 weighting over nose/nasolabial/mouth ROI for mid-face creases')
     parser.add_argument('--cycle-weight', type=float, default=cfg.get('cycle_weight', 0.0), help='Weight for zero-FLAME expression-cycle consistency in Stage 2')
     parser.add_argument('--cycle-bank', type=Path, default=default_cycle_bank, help='Optional fixed GNM expression template bank (.pt) from build_expression_bank.py')
     parser.add_argument('--stage1-anchor-weight', type=float, default=default_anchor, help='Weight for zero-FLAME Stage 1 identity/camera anchor MSE in Stage 2')
@@ -232,6 +235,8 @@ def compute_batch_losses(
     selfsup_lip_weight: float = 3.0,
     brow_detail_weight: float = 0.0,
     scrunch_weight: float = 0.0,
+    render_grad_weight: float = 0.5,
+    midface_roi_boost: float = 0.0,
     cycle_weight: float = 0.0,
     cycle_bank: Optional[torch.Tensor] = None,
     anchor_encoder: Optional[torch.nn.Module] = None,
@@ -303,6 +308,9 @@ def compute_batch_losses(
 
         mouth_roi = build_mouth_roi_mask_batch(teacher_lm_ndc) * union_mask
         weighted_mask = union_mask * (1.0 + 2.0 * mouth_roi)
+        if midface_roi_boost > 0.0:
+            midface_roi = build_midface_roi_mask_batch(teacher_lm_ndc) * union_mask
+            weighted_mask = weighted_mask + union_mask * (midface_roi_boost * midface_roi)
         render_l1 = masked_l1_loss(gnm_render, teacher_render, weighted_mask)
         render_grad = masked_gradient_l1_loss(gnm_render, teacher_render, weighted_mask)
         lm_mse = landmark_reprojection_mse(gnm_lm_ndc, teacher_lm_ndc, landmark_weights)
@@ -313,7 +321,7 @@ def compute_batch_losses(
 
         total = (
             1.0 * render_l1
-            + 0.5 * render_grad
+            + render_grad_weight * render_grad
             + 2.0 * lm_mse
             + 4.0 * lip_detail
             + brow_detail_weight * brow_detail
@@ -595,6 +603,8 @@ def main() -> None:
         'selfsup_lip_weight': args.selfsup_lip_weight,
         'brow_detail_weight': args.brow_detail_weight,
         'scrunch_weight': args.scrunch_weight,
+        'render_grad_weight': args.render_grad_weight,
+        'midface_roi_boost': args.midface_roi_boost,
         'cycle_weight': args.cycle_weight,
         'cycle_bank': str(args.cycle_bank.resolve()) if (args.cycle_bank is not None and args.cycle_weight > 0.0) else None,
         'stage1_anchor_weight': args.stage1_anchor_weight,
@@ -672,6 +682,8 @@ def main() -> None:
                 selfsup_lip_weight=args.selfsup_lip_weight,
                 brow_detail_weight=args.brow_detail_weight,
                 scrunch_weight=args.scrunch_weight,
+                render_grad_weight=args.render_grad_weight,
+                midface_roi_boost=args.midface_roi_boost,
                 cycle_weight=args.cycle_weight,
                 cycle_bank=cycle_bank,
                 anchor_encoder=anchor_encoder,
@@ -720,6 +732,8 @@ def main() -> None:
                     selfsup_lip_weight=args.selfsup_lip_weight,
                     brow_detail_weight=args.brow_detail_weight,
                     scrunch_weight=args.scrunch_weight,
+                    render_grad_weight=args.render_grad_weight,
+                    midface_roi_boost=args.midface_roi_boost,
                     cycle_weight=args.cycle_weight,
                     cycle_bank=cycle_bank,
                     anchor_encoder=anchor_encoder,
@@ -764,6 +778,8 @@ def main() -> None:
                         selfsup_lip_weight=args.selfsup_lip_weight,
                         brow_detail_weight=args.brow_detail_weight,
                         scrunch_weight=args.scrunch_weight,
+                        render_grad_weight=args.render_grad_weight,
+                        midface_roi_boost=args.midface_roi_boost,
                         cycle_weight=args.cycle_weight,
                         cycle_bank=cycle_bank,
                         anchor_encoder=anchor_encoder,

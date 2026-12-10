@@ -147,6 +147,30 @@ def build_mouth_roi_mask_batch(
     return roi
 
 
+def build_midface_roi_mask_batch(
+    target_ndc: Tensor,
+    image_size: int = SMIRK_IMAGE_SIZE,
+    pad_x: int = 24,
+    pad_top: int = 12,
+    pad_bottom: int = 20,
+) -> Tensor:
+    """Build a ``(B, 1, H, W)`` binary mask covering nose, nasolabial folds, and mouth (27..35, 48..67)."""
+    batch_size = target_ndc.shape[0]
+    roi = target_ndc.new_zeros((batch_size, 1, image_size, image_size))
+    with torch.no_grad():
+        midface_pts = torch.cat([target_ndc[:, 27:36], target_ndc[:, 48:68]], dim=1)
+        midface_px = (midface_pts + 1.0) * (image_size / 2.0)
+        for idx in range(batch_size):
+            pts = midface_px[idx]
+            x0 = max(0, int(pts[:, 0].min().item()) - pad_x)
+            x1 = min(image_size, int(pts[:, 0].max().item()) + pad_x)
+            y0 = max(0, int(pts[:, 1].min().item()) - pad_top)
+            y1 = min(image_size, int(pts[:, 1].max().item()) + pad_bottom)
+            if x1 > x0 and y1 > y0:
+                roi[idx, 0, y0:y1, x0:x1] = 1.0
+    return roi
+
+
 def silhouette_overshoot_loss(pred_render: Tensor, target_mask: Tensor) -> Tensor:
     """Penalize rendered GNM pixels extending outside the target face silhouette.
 

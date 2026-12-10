@@ -11,6 +11,7 @@ try:
     import torch
     from smirk_gnm.losses import (
         brow_detail_loss,
+        build_midface_roi_mask_batch,
         build_mouth_roi_mask_batch,
         default_landmark_weights,
         gnm_parameter_prior,
@@ -73,6 +74,9 @@ class TestLossHelpers(unittest.TestCase):
         roi = build_mouth_roi_mask_batch(target, image_size=224)
         self.assertEqual(tuple(roi.shape), (2, 1, 224, 224))
         self.assertGreater(float(roi.sum().item()), 0.0)
+        mid_roi = build_midface_roi_mask_batch(target, image_size=224)
+        self.assertEqual(tuple(mid_roi.shape), (2, 1, 224, 224))
+        self.assertGreaterEqual(float(mid_roi.sum().item()), float(roi.sum().item()))
 
     def test_silhouette_overshoot_loss_only_penalizes_outside_target(self) -> None:
         pred = torch.ones((1, 3, 4, 4), requires_grad=True)
