@@ -40,6 +40,7 @@ from smirk_gnm.dataset import (
 )
 from smirk_gnm.env import git_metadata, resolve_project_paths
 from smirk_gnm.losses import (
+    DINOv2SemanticLoss,
     VGGPerceptualLoss,
     brow_detail_loss,
     build_mouth_roi_mask_batch,
@@ -50,6 +51,7 @@ from smirk_gnm.losses import (
     lip_and_eye_detail_loss,
     masked_gradient_l1_loss,
     masked_l1_loss,
+    nose_mouth_scrunch_loss,
     silhouette_overshoot_loss,
 )
 from smirk_gnm.runtime import (
@@ -109,10 +111,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--freeze-shape', action='store_true', default=cfg.get('freeze_shape', False), help='Keep shape_encoder (backbone and head) frozen to prevent identity-expression entanglement')
     parser.add_argument('--freeze-expression-backbone', action='store_true', default=cfg.get('freeze_expression_backbone', False), help='Keep pretrained SMIRK expression_encoder backbone frozen while training its linear head')
     parser.add_argument('--augment', action='store_true', default=cfg.get('augment', False), help='Enable horizontal flip and mild color jitter on train split')
+    parser.add_argument('--robust-augment', action='store_true', default=cfg.get('robust_augment', False), help='Enable exact 2x3 affine jitter plus encoder-input-only forehead/patch occlusion and blur on train split')
     parser.add_argument('--perceptual-weight', type=float, default=default_perceptual, help='Weight for frozen VGG16 perceptual loss on gnm_recon (Stage 2 default 0.15)')
+    parser.add_argument('--semantic-weight', type=float, default=cfg.get('semantic_weight', 0.0), help='Weight for frozen Apache-2.0 DINOv2 semantic cosine loss on gnm_recon')
     parser.add_argument('--selfsup-lm-weight', type=float, default=cfg.get('selfsup_lm_weight', 2.0), help='Weight for MediaPipe inner-face 2D landmark MSE in Stage 2')
     parser.add_argument('--selfsup-lip-weight', type=float, default=cfg.get('selfsup_lip_weight', 3.0), help='Weight for MediaPipe lip/eye detail loss in Stage 2')
     parser.add_argument('--brow-detail-weight', type=float, default=cfg.get('brow_detail_weight', 0.0), help='Weight for translation-invariant brow furrow/tilt detail loss')
+    parser.add_argument('--scrunch-weight', type=float, default=cfg.get('scrunch_weight', 0.0), help='Weight for translation-invariant nose-to-lip scrunch, nostril flare, and mouth-corner loss')
     parser.add_argument('--cycle-weight', type=float, default=cfg.get('cycle_weight', 0.0), help='Weight for zero-FLAME expression-cycle consistency in Stage 2')
     parser.add_argument('--cycle-bank', type=Path, default=default_cycle_bank, help='Optional fixed GNM expression template bank (.pt) from build_expression_bank.py')
     parser.add_argument('--stage1-anchor-weight', type=float, default=default_anchor, help='Weight for zero-FLAME Stage 1 identity/camera anchor MSE in Stage 2')
@@ -161,13 +166,14 @@ def build_train_dataset(
     replay_dir: Optional[Path],
     replay_max_samples: int,
     seed: int,
+    robust_augment: bool = False,
 ) -> Tuple[Dataset, int]:
     """Build primary train dataset, optionally concatenated with a deterministic replay slice."""
-    primary = FaceCropDataset(primary_dir, split='train', augment=augment)
+    primary = FaceCropDataset(primary_dir, split='train', augment=augment, robust_augment=robust_augment)
     if replay_dir is None:
         return primary, 0
 
-    replay = FaceCropDataset(replay_dir, split='train', augment=augment)
+    replay = FaceCropDataset(replay_dir, split='train', augment=augment, robust_augment=robust_augment)
     cap = replay_max_samples if replay_max_samples > 0 else len(primary)
     if cap < len(replay):
         rng = np.random.default_rng(seed)
@@ -220,9 +226,12 @@ def compute_batch_losses(
     device: torch.device,
     perceptual_loss_fn: Optional[torch.nn.Module] = None,
     perceptual_weight: float = 0.0,
+    semantic_loss_fn: Optional[torch.nn.Module] = None,
+    semantic_weight: float = 0.0,
     selfsup_lm_weight: float = 2.0,
     selfsup_lip_weight: float = 3.0,
     brow_detail_weight: float = 0.0,
+    scrunch_weight: float = 0.0,
     cycle_weight: float = 0.0,
     cycle_bank: Optional[torch.Tensor] = None,
     anchor_encoder: Optional[torch.nn.Module] = None,
@@ -235,10 +244,11 @@ def compute_batch_losses(
 ) -> Tuple[torch.Tensor, Dict[str, float], Dict[str, torch.Tensor]]:
     """Run one forward pass and compute Stage 1 (teacher) or Stage 2 (selfsup) losses."""
     images = batch['image'].to(device)
+    encoder_images = batch.get('encoder_image', batch['image']).to(device)
     landmarks_px = batch['landmarks_px'].to(device)
     landmarks_68_px = batch['landmarks_68_px'].to(device)
 
-    params = encoder(images)
+    params = encoder(encoder_images)
     gnm_inputs = {key: val for key, val in params.items() if key != 'camera'}
     vertices, landmarks_3d = gnm.vertices_and_landmarks(landmark_type, **gnm_inputs)
     gnm_out = gnm_renderer(vertices, params['camera'], landmarks=landmarks_3d)
@@ -264,6 +274,11 @@ def compute_batch_losses(
     recon_perceptual = (
         perceptual_loss_fn(gnm_recon, images, gnm_mask)
         if (perceptual_loss_fn is not None and perceptual_weight > 0.0)
+        else images.new_zeros(())
+    )
+    recon_semantic = (
+        semantic_loss_fn(gnm_recon, images, gnm_mask)
+        if (semantic_loss_fn is not None and semantic_weight > 0.0)
         else images.new_zeros(())
     )
 
@@ -293,6 +308,7 @@ def compute_batch_losses(
         lm_mse = landmark_reprojection_mse(gnm_lm_ndc, teacher_lm_ndc, landmark_weights)
         lip_detail = lip_and_eye_detail_loss(gnm_lm_ndc, teacher_lm_ndc)
         brow_detail = brow_detail_loss(gnm_lm_ndc, teacher_lm_ndc)
+        scrunch = nose_mouth_scrunch_loss(gnm_lm_ndc, teacher_lm_ndc)
         overshoot = silhouette_overshoot_loss(gnm_render, teacher_mask)
 
         total = (
@@ -301,10 +317,12 @@ def compute_batch_losses(
             + 2.0 * lm_mse
             + 4.0 * lip_detail
             + brow_detail_weight * brow_detail
+            + scrunch_weight * scrunch
             + 1.5 * overshoot
             + 0.5 * recon_l1
             + 0.1 * recon_grad
             + perceptual_weight * recon_perceptual
+            + semantic_weight * recon_semantic
             + prior_loss
         )
         metrics = {
@@ -314,9 +332,11 @@ def compute_batch_losses(
             'lm_mse': float(lm_mse.item()),
             'lip_detail': float(lip_detail.item()),
             'brow_detail': float(brow_detail.item()),
+            'scrunch': float(scrunch.item()),
             'overshoot': float(overshoot.item()),
             'recon_l1': float(recon_l1.item()),
             'perceptual': float(recon_perceptual.item()),
+            'semantic': float(recon_semantic.item()),
             'prior': float(prior_loss.item()),
         }
         visuals['teacher_renders'] = teacher_render
@@ -327,6 +347,7 @@ def compute_batch_losses(
     lm_mse = landmark_reprojection_mse(gnm_lm_ndc, mp_lm_ndc, inner_lm_weights)
     lip_detail = lip_and_eye_detail_loss(gnm_lm_ndc, mp_lm_ndc)
     brow_detail = brow_detail_loss(gnm_lm_ndc, mp_lm_ndc)
+    scrunch = nose_mouth_scrunch_loss(gnm_lm_ndc, mp_lm_ndc)
     anchor_params = None
     anchor_loss = images.new_zeros(())
     if anchor_encoder is not None and (stage1_anchor_weight > 0.0 or (cycle_weight > 0.0 and cycle_bank is None)):
@@ -391,9 +412,11 @@ def compute_batch_losses(
         1.0 * recon_l1
         + 0.5 * recon_grad
         + perceptual_weight * recon_perceptual
+        + semantic_weight * recon_semantic
         + selfsup_lm_weight * lm_mse
         + selfsup_lip_weight * lip_detail
         + brow_detail_weight * brow_detail
+        + scrunch_weight * scrunch
         + cycle_weight * cycle_loss
         + stage1_anchor_weight * anchor_loss
         + prior_loss
@@ -403,9 +426,11 @@ def compute_batch_losses(
         'recon_l1': float(recon_l1.item()),
         'recon_grad': float(recon_grad.item()),
         'perceptual': float(recon_perceptual.item()),
+        'semantic': float(recon_semantic.item()),
         'lm_mse': float(lm_mse.item()),
         'lip_detail': float(lip_detail.item()),
         'brow_detail': float(brow_detail.item()),
+        'scrunch': float(scrunch.item()),
         'cycle': float(cycle_loss.item()),
         'anchor': float(anchor_loss.item()),
         'prior': float(prior_loss.item()),
@@ -458,6 +483,10 @@ def main() -> None:
     perceptual_loss_fn: Optional[torch.nn.Module] = None
     if args.perceptual_weight > 0.0:
         perceptual_loss_fn = VGGPerceptualLoss().to(device).eval()
+
+    semantic_loss_fn: Optional[torch.nn.Module] = None
+    if args.semantic_weight > 0.0:
+        semantic_loss_fn = DINOv2SemanticLoss().to(device).eval()
 
     if args.resume is not None:
         resume_state = load_torch_checkpoint(args.resume.resolve())
@@ -523,6 +552,7 @@ def main() -> None:
         replay_dir=replay_dir,
         replay_max_samples=args.replay_max_samples,
         seed=args.seed,
+        robust_augment=args.robust_augment,
     )
     val_dataset = FaceCropDataset(args.data_dir.resolve(), split='val', augment=False)
     train_loader = DataLoader(
@@ -558,10 +588,13 @@ def main() -> None:
         'freeze_shape': args.freeze_shape,
         'freeze_expression_backbone': args.freeze_expression_backbone,
         'augment': args.augment,
+        'robust_augment': args.robust_augment,
         'perceptual_weight': args.perceptual_weight,
+        'semantic_weight': args.semantic_weight,
         'selfsup_lm_weight': args.selfsup_lm_weight,
         'selfsup_lip_weight': args.selfsup_lip_weight,
         'brow_detail_weight': args.brow_detail_weight,
+        'scrunch_weight': args.scrunch_weight,
         'cycle_weight': args.cycle_weight,
         'cycle_bank': str(args.cycle_bank.resolve()) if (args.cycle_bank is not None and args.cycle_weight > 0.0) else None,
         'stage1_anchor_weight': args.stage1_anchor_weight,
@@ -633,9 +666,12 @@ def main() -> None:
                 device,
                 perceptual_loss_fn=perceptual_loss_fn,
                 perceptual_weight=args.perceptual_weight,
+                semantic_loss_fn=semantic_loss_fn,
+                semantic_weight=args.semantic_weight,
                 selfsup_lm_weight=args.selfsup_lm_weight,
                 selfsup_lip_weight=args.selfsup_lip_weight,
                 brow_detail_weight=args.brow_detail_weight,
+                scrunch_weight=args.scrunch_weight,
                 cycle_weight=args.cycle_weight,
                 cycle_bank=cycle_bank,
                 anchor_encoder=anchor_encoder,
@@ -678,9 +714,12 @@ def main() -> None:
                     device,
                     perceptual_loss_fn=perceptual_loss_fn,
                     perceptual_weight=args.perceptual_weight,
+                    semantic_loss_fn=semantic_loss_fn,
+                    semantic_weight=args.semantic_weight,
                     selfsup_lm_weight=args.selfsup_lm_weight,
                     selfsup_lip_weight=args.selfsup_lip_weight,
                     brow_detail_weight=args.brow_detail_weight,
+                    scrunch_weight=args.scrunch_weight,
                     cycle_weight=args.cycle_weight,
                     cycle_bank=cycle_bank,
                     anchor_encoder=anchor_encoder,
@@ -719,9 +758,12 @@ def main() -> None:
                         device,
                         perceptual_loss_fn=perceptual_loss_fn,
                         perceptual_weight=args.perceptual_weight,
+                        semantic_loss_fn=semantic_loss_fn,
+                        semantic_weight=args.semantic_weight,
                         selfsup_lm_weight=args.selfsup_lm_weight,
                         selfsup_lip_weight=args.selfsup_lip_weight,
                         brow_detail_weight=args.brow_detail_weight,
+                        scrunch_weight=args.scrunch_weight,
                         cycle_weight=args.cycle_weight,
                         cycle_bank=cycle_bank,
                         anchor_encoder=anchor_encoder,
@@ -777,11 +819,15 @@ def main() -> None:
         if args.stage == 'selfsup':
             extra = (
                 f' val_lm={val_avg["lm_mse"]:.5f} val_lip={val_avg["lip_detail"]:.5f}'
-                f' val_brow={val_avg["brow_detail"]:.5f} val_cyc={val_avg["cycle"]:.5f}'
-                f' val_perc={val_avg["perceptual"]:.4f} val_anc={val_avg["anchor"]:.5f}'
+                f' val_brow={val_avg["brow_detail"]:.5f} val_scr={val_avg["scrunch"]:.5f}'
+                f' val_cyc={val_avg["cycle"]:.5f} val_perc={val_avg["perceptual"]:.4f}'
+                f' val_sem={val_avg["semantic"]:.4f} val_anc={val_avg["anchor"]:.5f}'
             )
         else:
-            extra = f' val_rl1={val_avg["render_l1"]:.5f} val_lip={val_avg["lip_detail"]:.5f} val_brow={val_avg["brow_detail"]:.5f}'
+            extra = (
+                f' val_rl1={val_avg["render_l1"]:.5f} val_lip={val_avg["lip_detail"]:.5f}'
+                f' val_brow={val_avg["brow_detail"]:.5f} val_scr={val_avg["scrunch"]:.5f}'
+            )
         if replay_val_avg is not None:
             extra += f' replay_recon={replay_val_avg["recon_l1"]:.5f} replay_lm={replay_val_avg["lm_mse"]:.5f}'
         print(

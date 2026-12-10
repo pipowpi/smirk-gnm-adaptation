@@ -68,6 +68,74 @@ def flip_landmarks_68_horizontal(
     return flipped[list(IBUG68_FLIP_PERMUTATION)]
 
 
+def apply_affine_to_sample(
+    pixels: np.ndarray,
+    landmarks_px: np.ndarray,
+    landmarks_68_px: np.ndarray,
+    angle_deg: float,
+    scale: float,
+    tx: float,
+    ty: float,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Warp an RGB float image and transform both landmark sets with the exact 2x3 affine matrix."""
+    import cv2
+
+    height, width = pixels.shape[:2]
+    center = ((width - 1.0) * 0.5, (height - 1.0) * 0.5)
+    mat = cv2.getRotationMatrix2D(center, float(angle_deg), float(scale))
+    mat[0, 2] += float(tx)
+    mat[1, 2] += float(ty)
+
+    warped = cv2.warpAffine(
+        pixels, mat, (width, height), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101
+    ).astype(np.float32)
+
+    def _transform_pts(pts: np.ndarray) -> np.ndarray:
+        out = np.asarray(pts, dtype=np.float32).copy()
+        xy = out[:, :2]
+        ones = np.ones((xy.shape[0], 1), dtype=np.float32)
+        out[:, :2] = (np.concatenate([xy, ones], axis=1) @ mat.T).astype(np.float32)
+        return out
+
+    return warped, _transform_pts(landmarks_px), _transform_pts(landmarks_68_px)
+
+
+def apply_input_occlusion_and_blur(pixels: np.ndarray) -> np.ndarray:
+    """Apply encoder-input-only forehead/patch occlusion, gamma jitter, and mild blur.
+
+    Simulates headbands/bandanas/bangs (like test_image1) and compressed in-the-wild
+    screenshots while supervision targets stay unoccluded.
+    """
+    import cv2
+
+    out = pixels.copy()
+    height, width = out.shape[:2]
+
+    # 35% chance of forehead strip occlusion (bandana/hat/hair) or small random patch cutout.
+    if float(torch.rand(())) < 0.35:
+        fill_color = np.array(
+            [float(torch.rand(())), float(torch.rand(())), float(torch.rand(()))], dtype=np.float32
+        )
+        if float(torch.rand(())) < 0.65:
+            # Top forehead strip covering 14%..28% of crop height.
+            strip_h = int(height * (0.14 + 0.14 * float(torch.rand(()))))
+            out[:strip_h, :, :] = fill_color
+        else:
+            patch_h = int(height * (0.12 + 0.12 * float(torch.rand(()))))
+            patch_w = int(width * (0.12 + 0.14 * float(torch.rand(()))))
+            y0 = int(float(torch.rand(())) * max(1, height - patch_h))
+            x0 = int(float(torch.rand(())) * max(1, width - patch_w))
+            out[y0:y0 + patch_h, x0:x0 + patch_w, :] = fill_color
+
+    # 30% chance of mild gamma jitter and 25% chance of mild Gaussian blur.
+    if float(torch.rand(())) < 0.30:
+        gamma = 0.85 + 0.30 * float(torch.rand(()))
+        out = np.power(np.clip(out, 1e-6, 1.0), gamma).astype(np.float32)
+    if float(torch.rand(())) < 0.25:
+        out = cv2.GaussianBlur(out, (3, 3), sigmaX=0.6 + 0.6 * float(torch.rand(()))).astype(np.float32)
+    return np.clip(out, 0.0, 1.0)
+
+
 class FaceCropDataset(Dataset):
     """Loads preprocessed 224x224 face crops and 2D MediaPipe landmarks from a manifest."""
 
@@ -76,12 +144,14 @@ class FaceCropDataset(Dataset):
         data_dir: Path,
         split: str = 'train',
         augment: bool = False,
+        robust_augment: bool = False,
         hflip_prob: float = 0.5,
         color_jitter: float = 0.08,
     ) -> None:
         """Initialize dataset from ``<data_dir>/manifest.json`` for ``train`` or ``val`` split."""
         self.data_dir = Path(data_dir)
-        self.augment = augment
+        self.augment = augment or robust_augment
+        self.robust_augment = robust_augment
         self.hflip_prob = hflip_prob
         self.color_jitter = color_jitter
         manifest_path = self.data_dir / 'manifest.json'
@@ -115,15 +185,30 @@ class FaceCropDataset(Dataset):
                 landmarks_px[:, 0] = (SMIRK_IMAGE_SIZE - 1.0) - landmarks_px[:, 0]
                 landmarks_68_px = flip_landmarks_68_horizontal(landmarks_68_px, SMIRK_IMAGE_SIZE)
 
+            if self.robust_augment and float(torch.rand(())) < 0.7:
+                angle = (float(torch.rand(())) * 2.0 - 1.0) * 12.0
+                scale = 1.0 + (float(torch.rand(())) * 2.0 - 1.0) * 0.08
+                tx = (float(torch.rand(())) * 2.0 - 1.0) * 0.05 * SMIRK_IMAGE_SIZE
+                ty = (float(torch.rand(())) * 2.0 - 1.0) * 0.05 * SMIRK_IMAGE_SIZE
+                pixels, landmarks_px, landmarks_68_px = apply_affine_to_sample(
+                    pixels, landmarks_px, landmarks_68_px, angle_deg=angle, scale=scale, tx=tx, ty=ty
+                )
+
             if self.color_jitter > 0.0:
                 brightness = 1.0 + (float(torch.rand(())) * 2.0 - 1.0) * self.color_jitter
                 contrast = 1.0 + (float(torch.rand(())) * 2.0 - 1.0) * self.color_jitter
                 mean_rgb = pixels.mean(axis=(0, 1), keepdims=True)
                 pixels = np.clip((pixels - mean_rgb) * contrast + mean_rgb * brightness, 0.0, 1.0)
 
+        encoder_pixels = pixels
+        if self.robust_augment:
+            encoder_pixels = apply_input_occlusion_and_blur(pixels)
+
         image = torch.from_numpy(pixels).permute(2, 0, 1)
+        encoder_image = torch.from_numpy(encoder_pixels).permute(2, 0, 1)
         return {
             'image': image,
+            'encoder_image': encoder_image,
             'landmarks_px': torch.from_numpy(landmarks_px),
             'landmarks_68_px': torch.from_numpy(landmarks_68_px),
             'name': record['name'],

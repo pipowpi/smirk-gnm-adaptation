@@ -18,6 +18,7 @@ try:
         lip_and_eye_detail_loss,
         masked_gradient_l1_loss,
         masked_l1_loss,
+        nose_mouth_scrunch_loss,
         silhouette_overshoot_loss,
     )
     _HAS_TORCH = True
@@ -107,6 +108,23 @@ class TestLossHelpers(unittest.TestCase):
         self.assertGreater(float(loss.item()), 0.0)
         loss.backward()
         self.assertTrue(torch.isfinite(furrowed.grad).all())
+
+    def test_nose_mouth_scrunch_loss_is_shift_invariant_and_detects_scrunch(self) -> None:
+        target = torch.zeros((2, 68, 2))
+        target[:, [30, 31, 32, 33, 34, 35], 1] = 0.0
+        target[:, [48, 50, 51, 52, 54], 1] = 0.25
+        target[:, 31, 0] = -0.1
+        target[:, 35, 0] = 0.1
+        shifted = target + torch.tensor([0.12, -0.08])
+        self.assertAlmostEqual(float(nose_mouth_scrunch_loss(shifted, target).item()), 0.0, places=6)
+
+        scrunched = target.clone().detach().requires_grad_(True)
+        with torch.no_grad():
+            scrunched[:, [50, 51, 52], 1] -= 0.06
+        loss = nose_mouth_scrunch_loss(scrunched, target)
+        self.assertGreater(float(loss.item()), 0.0)
+        loss.backward()
+        self.assertTrue(torch.isfinite(scrunched.grad).all())
 
 
 if __name__ == '__main__':

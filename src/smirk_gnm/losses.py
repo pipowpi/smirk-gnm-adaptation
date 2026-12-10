@@ -101,6 +101,29 @@ def brow_detail_loss(pred_ndc: Tensor, target_ndc: Tensor) -> Tensor:
     return pinch_loss + edge_loss + tilt_loss
 
 
+def nose_mouth_scrunch_loss(pred_ndc: Tensor, target_ndc: Tensor) -> Tensor:
+    """Supervise translation-invariant nose-to-lip scrunch, nostril flare, and mouth-corner drop.
+
+    Targets mid/lower-face expression cues (scowls, disgust, sneers) that sparse
+    per-point MSE misses because nose landmarks carry low weight and global offsets
+    mask relative compression between the nose base and upper lip.
+    """
+    # Nose-base to upper-lip vertical/2D compression: (32->50, 33->51, 34->52).
+    pred_scrunch = pred_ndc[:, [50, 51, 52]] - pred_ndc[:, [32, 33, 34]]
+    target_scrunch = target_ndc[:, [50, 51, 52]] - target_ndc[:, [32, 33, 34]]
+    scrunch_loss = (pred_scrunch - target_scrunch).square().sum(dim=-1).mean()
+
+    # Nostril flare width (35 - 31) and mouth-corner vectors relative to nose tip (48 - 30, 54 - 30).
+    pred_flare = pred_ndc[:, 35] - pred_ndc[:, 31]
+    target_flare = target_ndc[:, 35] - target_ndc[:, 31]
+    flare_loss = (pred_flare - target_flare).square().sum(dim=-1).mean()
+
+    pred_corners = pred_ndc[:, [48, 54]] - pred_ndc[:, [30, 30]]
+    target_corners = target_ndc[:, [48, 54]] - target_ndc[:, [30, 30]]
+    corner_loss = (pred_corners - target_corners).square().sum(dim=-1).mean()
+    return scrunch_loss + flare_loss + corner_loss
+
+
 def build_mouth_roi_mask_batch(
     target_ndc: Tensor,
     image_size: int = SMIRK_IMAGE_SIZE,
@@ -210,3 +233,37 @@ class VGGPerceptualLoss(nn.Module):
             if idx in self.layer_indices:
                 loss = loss + F.l1_loss(x_pred, x_target)
         return loss / len(self.layer_indices)
+
+
+class DINOv2SemanticLoss(nn.Module):
+    """Frozen Apache-2.0 DINOv2 semantic cosine loss for expression-aware Stage 2 training.
+
+    Used strictly as a training-time perceptual/semantic loss (never as the inference
+    encoder, which stays MobileNetV3) to penalize flattened scowls, nose scrunches,
+    and softened expressions that pixel L1 and shallow VGG layers miss.
+    """
+
+    def __init__(self, model_name: str = 'vit_small_patch14_dinov2.lvd142m') -> None:
+        """Load a frozen timm DINOv2 ViT-S/14 backbone with dynamic 224x224 support."""
+        super().__init__()
+        import timm
+
+        self.backbone = timm.create_model(
+            model_name, pretrained=True, num_classes=0, dynamic_img_size=True
+        ).eval()
+        for param in self.backbone.parameters():
+            param.requires_grad_(False)
+        self.register_buffer('mean', torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
+        self.register_buffer('std', torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
+
+    def forward(self, pred: Tensor, target: Tensor, mask: Optional[Tensor] = None) -> Tensor:
+        """Compute cosine distance between frozen DINOv2 embeddings of ``pred`` and ``target``."""
+        if mask is not None:
+            pred = pred * mask + target * (1.0 - mask)
+        x_pred = (pred - self.mean) / self.std
+        x_target = (target - self.mean) / self.std
+
+        feat_pred = self.backbone(x_pred)
+        with torch.no_grad():
+            feat_target = self.backbone(x_target)
+        return (1.0 - F.cosine_similarity(feat_pred, feat_target, dim=-1)).mean()

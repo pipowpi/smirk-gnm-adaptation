@@ -310,6 +310,15 @@
       "ref": "feat/gnm-encoder-training",
       "summary": "Completed GPU 1 unattended ablation suite and unified dual-split eval (300 samples each on unseen FEED val and held-out CelebA+FFHQ val) across all 7 models. stage2_from_s1exp_brow_only (resuming stage1_teacher_expressive/best.pt, brow_detail_weight=4.0, cycle_weight=0.0, 8k replay; Ep 9 best val_total=0.08685) emerged as the top overall Stage 2 model quantitatively: unseen FEED val Inner NME 0.0448 (best of all models; Brows 0.0561 [-35.7% vs stage2_selfsup_feed], Eyes 0.0333, Outer Lips 0.0381, Inner Lips 0.0403), Face L1 0.03950, Mouth L1 0.04676, PSNR 27.16 dB, SSIM 0.8634, 3.14 ms/img (beating SMIRK-FLAME on every metric); held-out CelebA+FFHQ val Sil IoU 0.9445, Inner NME 0.0295 (Brows 0.0443), Face L1 0.04980, PSNR 25.23 dB, 3.13 ms/img. Option A cycle runs (stage2_from_s1exp_smirk_cycle and ..._frozen_expr) trained without collapse but slightly trailed stage2_from_s1exp_brow_only quantitatively (FEED PSNR 27.05/26.95 dB, Inner NME 0.0494/0.0516).",
       "reason": "Record complete 7-model quantitative ablation suite across unseen FEED and CelebA+FFHQ before visual sign-off."
+    },
+    {
+      "id": "STEP-030",
+      "date": "2026-12-09",
+      "type": "feature",
+      "commit": "pending",
+      "ref": "feat/gnm-encoder-training",
+      "summary": "Added translation-invariant nose_mouth_scrunch_loss (nose-base-to-upper-lip compression, nostril flare, mouth-corner-to-nose-tip vectors) and frozen Apache-2.0 DINOv2SemanticLoss (timm vit_small_patch14_dinov2.lvd142m, training-time loss only, keeping MobileNetV3 inference architecture unchanged) in src/smirk_gnm/losses.py; added exact 2x3 OpenCV affine jitter (apply_affine_to_sample) plus encoder-input-only forehead/patch occlusion, gamma jitter, and mild blur (apply_input_occlusion_and_blur) in src/smirk_gnm/dataset.py; wired --robust-augment, --scrunch-weight, and --semantic-weight into scripts/train_encoder.py with parallel 2-GPU configs stage1_teacher_robust_aug.json and stage2_from_s1exp_semantic.json and unit tests.",
+      "reason": "Attack remaining mid/lower-face scowl softness and forehead-occlusion (bandana/hat) damping without altering SMIRK's 3-backbone MobileNetV3 inference architecture."
     }
   ],
   "bugs": [
