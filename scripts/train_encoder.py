@@ -45,6 +45,7 @@ from smirk_gnm.losses import (
     brow_detail_loss,
     build_midface_roi_mask_batch,
     build_mouth_roi_mask_batch,
+    build_uniform_laplacian_edges,
     default_landmark_weights,
     gnm_parameter_prior,
     inner_face_landmark_weights,
@@ -52,6 +53,7 @@ from smirk_gnm.losses import (
     lip_and_eye_detail_loss,
     masked_gradient_l1_loss,
     masked_l1_loss,
+    mesh_laplacian_delta_loss,
     nose_mouth_scrunch_loss,
     silhouette_overshoot_loss,
 )
@@ -129,6 +131,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--stage1-anchor-weight', type=float, default=default_anchor, help='Weight for zero-FLAME Stage 1 identity/camera anchor MSE in Stage 2')
     parser.add_argument('--expr-prior-weight', type=float, default=cfg.get('expr_prior_weight', 3e-5), help='Gaussian L2 prior weight on GNM expression coefficients (default 3e-5; raise to ~5e-3 to regularize 350-dim Stage 2)')
     parser.add_argument('--detail-huber-beta', type=float, default=cfg.get('detail_huber_beta', 0.0), help='If > 0, use L2-calibrated Smooth-L1 (Huber) beta in NDC for Stage 2 lip/eye and scrunch detail losses (e.g. 0.02)')
+    parser.add_argument('--laplacian-weight', type=float, default=cfg.get('laplacian_weight', 0.0), help='Weight for mesh-space discrete Laplacian smoothness ||L ΔV||^2 on canonical expression displacement (e.g. 500.0 or 1500.0)')
     parser.add_argument('--full-dims', action='store_true', default=cfg.get('full_dims', False), help='Predict all 253/383 GNM dims instead of 170/350 facial subspace')
     parser.add_argument('--device', choices=['cuda', 'cpu'], default=cfg.get('device', 'cuda'))
     parser.add_argument('--seed', type=int, default=cfg.get('seed', 42))
@@ -248,6 +251,8 @@ def compute_batch_losses(
     stage1_anchor_weight: float = 0.0,
     expr_prior_weight: float = 3e-5,
     detail_huber_beta: float = 0.0,
+    laplacian_weight: float = 0.0,
+    laplacian_buffers: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, float]] = None,
     mask_seed: Optional[int] = None,
     teacher_encoder: Optional[torch.nn.Module] = None,
     flame: Optional[torch.nn.Module] = None,
@@ -285,6 +290,31 @@ def compute_batch_losses(
         encoder.head_joint,
         expression_weight=expr_prior_weight,
     )
+    laplacian_loss = images.new_zeros(())
+    if laplacian_weight > 0.0 and laplacian_buffers is not None:
+        lap_src, lap_dst, lap_inv_deg, lap_scale = laplacian_buffers
+        zero_rot = torch.zeros_like(params['rotations'])
+        zero_trans = torch.zeros_like(params['translation'])
+        id_det = params['identity'].detach()
+        verts_expr_canon, _ = gnm.vertices_and_landmarks(
+            landmark_type,
+            identity=id_det,
+            expression=params['expression'],
+            rotations=zero_rot,
+            translation=zero_trans,
+        )
+        with torch.no_grad():
+            verts_neut_canon, _ = gnm.vertices_and_landmarks(
+                landmark_type,
+                identity=id_det,
+                expression=torch.zeros_like(params['expression']),
+                rotations=zero_rot,
+                translation=zero_trans,
+            )
+        delta_v = (verts_expr_canon - verts_neut_canon)[:, gnm_renderer.vertex_ids]
+        laplacian_loss = mesh_laplacian_delta_loss(
+            delta_v, lap_src, lap_dst, lap_inv_deg, scale=lap_scale
+        )
     recon_l1 = masked_l1_loss(gnm_recon, images, gnm_mask) + 0.25 * masked_l1_loss(gnm_recon, images)
     recon_grad = masked_gradient_l1_loss(gnm_recon, images, gnm_mask)
     recon_perceptual = (
@@ -342,6 +372,7 @@ def compute_batch_losses(
             + 0.1 * recon_grad
             + perceptual_weight * recon_perceptual
             + semantic_weight * recon_semantic
+            + laplacian_weight * laplacian_loss
             + prior_loss
         )
         metrics = {
@@ -356,6 +387,7 @@ def compute_batch_losses(
             'recon_l1': float(recon_l1.item()),
             'perceptual': float(recon_perceptual.item()),
             'semantic': float(recon_semantic.item()),
+            'laplacian': float(laplacian_loss.item()),
             'prior': float(prior_loss.item()),
         }
         visuals['teacher_renders'] = teacher_render
@@ -438,6 +470,7 @@ def compute_batch_losses(
         + scrunch_weight * scrunch
         + cycle_weight * cycle_loss
         + stage1_anchor_weight * anchor_loss
+        + laplacian_weight * laplacian_loss
         + prior_loss
     )
     metrics = {
@@ -452,6 +485,7 @@ def compute_batch_losses(
         'scrunch': float(scrunch.item()),
         'cycle': float(cycle_loss.item()),
         'anchor': float(anchor_loss.item()),
+        'laplacian': float(laplacian_loss.item()),
         'prior': float(prior_loss.item()),
     }
     return total, metrics, visuals
@@ -501,6 +535,14 @@ def main() -> None:
 
     gnm_renderer = GNMRenderer(gnm).to(device).eval()
     initial_camera = compute_neutral_camera(gnm, gnm_renderer.vertex_ids)
+    laplacian_buffers: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, float]] = None
+    if args.laplacian_weight > 0.0:
+        lap_src, lap_dst, lap_inv_deg = build_uniform_laplacian_edges(
+            gnm_renderer.faces, num_vertices=int(gnm_renderer.vertex_ids.numel())
+        )
+        neutral_face = gnm.template_vertex_positions.detach()[gnm_renderer.vertex_ids]
+        lap_scale = float((neutral_face.amax(dim=0) - neutral_face.amin(dim=0))[:2].max().item())
+        laplacian_buffers = (lap_src, lap_dst, lap_inv_deg, lap_scale)
 
     encoder = GNMEncoder(
         gnm, initial_camera, restrict_facial_dims=not args.full_dims
@@ -646,6 +688,7 @@ def main() -> None:
         'stage1_anchor_weight': args.stage1_anchor_weight,
         'expr_prior_weight': args.expr_prior_weight,
         'detail_huber_beta': args.detail_huber_beta,
+        'laplacian_weight': args.laplacian_weight,
         'train_samples': len(train_dataset),
         'replay_samples': replay_samples,
         'val_samples': len(val_dataset),
@@ -732,6 +775,8 @@ def main() -> None:
                 stage1_anchor_weight=args.stage1_anchor_weight,
                 expr_prior_weight=args.expr_prior_weight,
                 detail_huber_beta=args.detail_huber_beta,
+                laplacian_weight=args.laplacian_weight,
+                laplacian_buffers=laplacian_buffers,
                 mask_seed=None,
                 teacher_encoder=teacher_encoder,
                 flame=flame,
@@ -786,8 +831,10 @@ def main() -> None:
                     cycle_bank=cycle_bank,
                     anchor_encoder=anchor_encoder,
                     stage1_anchor_weight=args.stage1_anchor_weight,
-                expr_prior_weight=args.expr_prior_weight,
-                detail_huber_beta=args.detail_huber_beta,
+                    expr_prior_weight=args.expr_prior_weight,
+                    detail_huber_beta=args.detail_huber_beta,
+                    laplacian_weight=args.laplacian_weight,
+                    laplacian_buffers=laplacian_buffers,
                     mask_seed=args.seed * 10000 + val_steps,
                     teacher_encoder=teacher_encoder,
                     flame=flame,
@@ -834,8 +881,10 @@ def main() -> None:
                         cycle_bank=cycle_bank,
                         anchor_encoder=anchor_encoder,
                         stage1_anchor_weight=args.stage1_anchor_weight,
-                expr_prior_weight=args.expr_prior_weight,
-                detail_huber_beta=args.detail_huber_beta,
+                        expr_prior_weight=args.expr_prior_weight,
+                        detail_huber_beta=args.detail_huber_beta,
+                        laplacian_weight=args.laplacian_weight,
+                        laplacian_buffers=laplacian_buffers,
                         mask_seed=args.seed * 20000 + rep_steps,
                         teacher_encoder=teacher_encoder,
                         flame=flame,
@@ -892,6 +941,7 @@ def main() -> None:
                 f' val_brow={val_avg["brow_detail"]:.5f} val_scr={val_avg["scrunch"]:.5f}'
                 f' val_cyc={val_avg["cycle"]:.5f} val_perc={val_avg["perceptual"]:.4f}'
                 f' val_sem={val_avg["semantic"]:.4f} val_anc={val_avg["anchor"]:.5f}'
+                + (f' val_lap={val_avg["laplacian"]:.2e}' if args.laplacian_weight > 0.0 else '')
             )
         else:
             extra = (

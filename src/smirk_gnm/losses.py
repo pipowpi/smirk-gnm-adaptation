@@ -243,6 +243,56 @@ def gnm_parameter_prior(
     )
 
 
+def build_uniform_laplacian_edges(
+    faces: Tensor,
+    num_vertices: Optional[int] = None,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Precompute deduplicated directed edges ``(src, dst)`` and inverse vertex degrees.
+
+    Deduplicating undirected triangle edges ensures boundary rims (eyelids, lips,
+    and the ``hockey_mask`` border) receive exact uniform neighbor weights rather
+    than half-weighted boundary edges.
+    """
+    tri = faces[0] if faces.ndim == 3 else faces
+    tri = tri.long()
+    n_verts = int(num_vertices) if num_vertices is not None else int(tri.max().item()) + 1
+    edges = torch.cat([tri[:, [0, 1]], tri[:, [1, 2]], tri[:, [2, 0]]], dim=0)
+    undirected = torch.stack([edges.amin(dim=1), edges.amax(dim=1)], dim=1)
+    undirected = torch.unique(undirected, dim=0)
+    src = torch.cat([undirected[:, 0], undirected[:, 1]], dim=0)
+    dst = torch.cat([undirected[:, 1], undirected[:, 0]], dim=0)
+    deg = torch.zeros(n_verts, dtype=torch.float32, device=tri.device)
+    deg.index_add_(0, src, torch.ones(src.shape[0], dtype=torch.float32, device=tri.device))
+    inv_deg = torch.where(deg > 0, 1.0 / deg.clamp_min(1.0), torch.zeros_like(deg))
+    return src, dst, inv_deg
+
+
+def mesh_laplacian_delta_loss(
+    delta_verts: Tensor,
+    src_idx: Tensor,
+    dst_idx: Tensor,
+    inv_deg: Tensor,
+    scale: float = 1.0,
+) -> Tensor:
+    """Frequency-selective discrete Laplacian smoothness on canonical expression displacement ``ΔV``.
+
+    Penalizes high-frequency local mesh kinks (closed-eyelid pinches, inner-lip seam
+    corrugations) without shrinking low-frequency expression amplitudes (jaw, smile,
+    brow furrow). ``delta_verts`` has shape ``(B, V, 3)``; dividing by ``scale``
+    (neutral front-face XY span) makes the penalty dimensionless and unit-invariant.
+    """
+    if scale <= 0.0:
+        raise ValueError(f'scale must be positive, got {scale}')
+    norm_delta = delta_verts / float(scale)
+    neighbor_sum = torch.zeros_like(norm_delta)
+    neighbor_sum.index_add_(1, src_idx, norm_delta[:, dst_idx])
+    lap = norm_delta - neighbor_sum * inv_deg.view(1, -1, 1)
+    active = (inv_deg > 0).to(norm_delta.dtype).view(1, -1, 1)
+    lap = lap * active
+    denom = active.sum().clamp_min(1.0) * norm_delta.shape[0]
+    return lap.square().sum() / denom
+
+
 class VGGPerceptualLoss(nn.Module):
     """Frozen multi-scale VGG16 perceptual L1 loss for self-supervised Stage 2 training."""
 

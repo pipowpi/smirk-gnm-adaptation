@@ -13,12 +13,14 @@ try:
         brow_detail_loss,
         build_midface_roi_mask_batch,
         build_mouth_roi_mask_batch,
+        build_uniform_laplacian_edges,
         default_landmark_weights,
         gnm_parameter_prior,
         landmark_reprojection_mse,
         lip_and_eye_detail_loss,
         masked_gradient_l1_loss,
         masked_l1_loss,
+        mesh_laplacian_delta_loss,
         nose_mouth_scrunch_loss,
         silhouette_overshoot_loss,
     )
@@ -129,6 +131,33 @@ class TestLossHelpers(unittest.TestCase):
         self.assertGreater(float(loss.item()), 0.0)
         loss.backward()
         self.assertTrue(torch.isfinite(scrunched.grad).all())
+
+    def test_mesh_laplacian_delta_loss_invariance_and_spike_penalty(self) -> None:
+        # 5-vertex wheel: center 0 surrounded by 1, 2, 3, 4 (4 triangles).
+        faces = torch.tensor([[[0, 1, 2], [0, 2, 3], [0, 3, 4], [0, 4, 1]]], dtype=torch.long)
+        src, dst, inv_deg = build_uniform_laplacian_edges(faces, num_vertices=5)
+        self.assertAlmostEqual(float(inv_deg[0].item()), 0.25, places=6)
+        self.assertAlmostEqual(float(inv_deg[1].item()), 1.0 / 3.0, places=6)
+
+        # Constant translation has zero discrete Laplacian everywhere.
+        const_delta = torch.full((2, 5, 3), 0.75)
+        self.assertAlmostEqual(
+            float(mesh_laplacian_delta_loss(const_delta, src, dst, inv_deg, scale=2.0).item()),
+            0.0,
+            places=6,
+        )
+
+        # Single-vertex spike incurs strong positive loss, finite grads, and exact scale invariance.
+        spike = torch.zeros((2, 5, 3), requires_grad=True)
+        with torch.no_grad():
+            spike[:, 0, 2] = 0.1
+        loss_s1 = mesh_laplacian_delta_loss(spike, src, dst, inv_deg, scale=1.0)
+        loss_s2 = mesh_laplacian_delta_loss(spike * 3.0, src, dst, inv_deg, scale=3.0)
+        self.assertGreater(float(loss_s1.item()), 0.0)
+        self.assertAlmostEqual(float(loss_s1.item()), float(loss_s2.item()), places=6)
+        loss_s1.backward()
+        self.assertTrue(torch.isfinite(spike.grad).all())
+        self.assertGreater(float(spike.grad[:, 0, 2].abs().sum().item()), 0.0)
 
 
 if __name__ == '__main__':
