@@ -3,21 +3,26 @@
 Evaluates one or more trained ``GNMEncoder`` checkpoints on a fixed held-out split
 (e.g., ``val``) using deterministic sparse-pixel masking and reports:
 - Silhouette IoU (GNM render mask vs. FLAME render mask)
-- Render L1 (GNM vs. FLAME inside union mask)
+- Render L1 and Render Grad L1 (GNM vs. FLAME inside union mask)
 - Inner-face 2D landmark NME + per-region NME (brows, nose, eyes, outer/inner lips) vs. MediaPipe
-- Face Recon L1, Mouth-ROI Recon L1, PSNR (dB), and local 11x11 windowed SSIM
+- Face Recon L1, Mouth-ROI Recon L1, PSNR (dB), local 11x11 windowed SSIM
+- Blind AlexNet perceptual distance (never used in SMIRK or Stage 2 training) inside shared face mask
+- Frozen DINOv2 semantic similarity (note: optimized in Stage 2 semantic runs)
+- Paired per-sample deltas (GNM - FLAME) with 95% confidence intervals
 - Pure GPU model+renderer latency (ms/img) separate from CPU masking
 """
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Sequence, Tuple
 
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Subset
 
@@ -50,6 +55,54 @@ LANDMARK_REGIONS: Tuple[Tuple[str, slice], ...] = (
 )
 
 
+class AlexNetPerceptualMetric(nn.Module):
+    """Frozen ImageNet AlexNet multi-layer feature distance (LPIPS-style, blind to SMIRK & Stage 2).
+
+    Neither baseline SMIRK-FLAME (VGG + ArcFace + EmotionNet) nor our Stage 2
+    training (VGG16 + DINOv2) optimizes AlexNet features, making this an
+    independent perceptual distance metric across the 5 conv-ReLU blocks.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        from torchvision.models import AlexNet_Weights, alexnet
+
+        features = alexnet(weights=AlexNet_Weights.IMAGENET1K_V1).features
+        self.slices = nn.ModuleList([
+            features[:2].eval(),   # relu1
+            features[2:5].eval(),  # relu2
+            features[5:8].eval(),  # relu3
+            features[8:10].eval(), # relu4
+            features[10:12].eval(),# relu5
+        ])
+        for param in self.parameters():
+            param.requires_grad_(False)
+        self.register_buffer('mean', torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
+        self.register_buffer('std', torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
+
+    @torch.no_grad()
+    def forward(
+        self,
+        pred: torch.Tensor,
+        target: torch.Tensor,
+        mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Return per-image ``(B,)`` mean channel-normalized AlexNet L2 feature distance inside ``mask``."""
+        x = (pred.clamp(0.0, 1.0) - self.mean) / self.std
+        y = (target.clamp(0.0, 1.0) - self.mean) / self.std
+        total = pred.new_zeros((pred.shape[0],))
+        for block in self.slices:
+            x = block(x)
+            y = block(y)
+            x_norm = F.normalize(x, p=2, dim=1, eps=1e-8)
+            y_norm = F.normalize(y, p=2, dim=1, eps=1e-8)
+            diff_sq = (x_norm - y_norm).square().sum(dim=1, keepdim=True)
+            m = F.interpolate(mask, size=diff_sq.shape[-2:], mode='bilinear', align_corners=False)
+            denom = m.flatten(1).sum(dim=1).clamp_min(1e-6)
+            total = total + (diff_sq * m).flatten(1).sum(dim=1) / denom
+        return total / float(len(self.slices))
+
+
 def parse_args() -> argparse.Namespace:
     """Parse CLI arguments for quantitative benchmark evaluation."""
     defaults = resolve_project_paths()
@@ -73,6 +126,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--smirk-checkpoint', type=Path, default=defaults['smirk_checkpoint'])
     parser.add_argument('--flame-model', type=Path, default=defaults['flame_model'])
     parser.add_argument('--no-dinov2', action='store_true', help='Skip frozen DINOv2 semantic similarity metric')
+    parser.add_argument('--no-alexnet', action='store_true', help='Skip blind AlexNet perceptual distance metric')
     parser.add_argument('--device', choices=['cuda', 'cpu'], default='cuda')
     parser.add_argument('--seed', type=int, default=42)
     return parser.parse_args()
@@ -89,15 +143,14 @@ def resolve_flame_model_path(smirk_repo: Path, explicit: Path | None) -> Path:
     return fallback if fallback.is_file() else baseline
 
 
-def compute_batch_psnr(pred: torch.Tensor, target: torch.Tensor) -> float:
-    """Compute mean per-image PSNR (dB) on ``(B, 3, H, W)`` tensors in ``[0, 1]``."""
+def compute_per_sample_psnr(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    """Compute per-image PSNR (dB) on ``(B, 3, H, W)`` tensors in ``[0, 1]``."""
     mse = (pred - target).square().mean(dim=(1, 2, 3)).clamp_min(1e-10)
-    psnr = -10.0 * torch.log10(mse)
-    return float(psnr.mean().item())
+    return -10.0 * torch.log10(mse)
 
 
-def compute_batch_ssim(pred: torch.Tensor, target: torch.Tensor, window_size: int = 11) -> float:
-    """Compute local windowed SSIM over ``window_size x window_size`` spatial neighborhoods."""
+def compute_per_sample_ssim(pred: torch.Tensor, target: torch.Tensor, window_size: int = 11) -> torch.Tensor:
+    """Compute per-image local windowed SSIM over ``window_size x window_size`` neighborhoods."""
     c1 = 0.01 ** 2
     c2 = 0.03 ** 2
     pad = window_size // 2
@@ -112,16 +165,24 @@ def compute_batch_ssim(pred: torch.Tensor, target: torch.Tensor, window_size: in
     ssim_map = ((2.0 * mu_xy + c1) * (2.0 * sigma_xy + c2)) / (
         (mu_x2 + mu_y2 + c1) * (sigma_x2 + sigma_y2 + c2)
     )
-    return float(ssim_map.mean().item())
+    return ssim_map.mean(dim=(1, 2, 3))
 
 
-def compute_region_nmes(pred_ndc: torch.Tensor, target_ndc: torch.Tensor) -> Dict[str, float]:
-    """Compute inter-ocular Normalized Mean Error (NME) overall (17..67) and per facial region."""
+def compute_per_sample_masked_l1(pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    """Compute per-image masked L1 error on ``(B, C, H, W)`` tensors."""
+    channels = pred.shape[1]
+    diff = (pred - target).abs() * mask
+    denom = (mask.flatten(1).sum(dim=1) * channels).clamp_min(1e-6)
+    return diff.flatten(1).sum(dim=1) / denom
+
+
+def compute_per_sample_region_nmes(pred_ndc: torch.Tensor, target_ndc: torch.Tensor) -> Dict[str, torch.Tensor]:
+    """Compute per-image inter-ocular NME overall (17..67) and per facial region."""
     iod = (target_ndc[:, 36] - target_ndc[:, 45]).norm(dim=-1).clamp_min(1e-4)
     dists = (pred_ndc - target_ndc).norm(dim=-1)
-    out: Dict[str, float] = {'inner': float((dists[:, 17:68].mean(dim=-1) / iod).mean().item())}
+    out: Dict[str, torch.Tensor] = {'inner': dists[:, 17:68].mean(dim=-1) / iod}
     for name, slc in LANDMARK_REGIONS:
-        out[name] = float((dists[:, slc].mean(dim=-1) / iod).mean().item())
+        out[name] = dists[:, slc].mean(dim=-1) / iod
     return out
 
 
@@ -134,23 +195,72 @@ def compute_silhouette_iou(mask_a: torch.Tensor, mask_b: torch.Tensor) -> float:
     return float((inter / union).mean().item())
 
 
+def summarize_paired_deltas(
+    candidate_vals: Sequence[float],
+    baseline_vals: Sequence[float],
+) -> Dict[str, Any]:
+    """Compute mean paired difference ``(candidate - baseline)`` and 95% confidence interval."""
+    n = len(candidate_vals)
+    if n == 0 or n != len(baseline_vals):
+        raise ValueError(f'Mismatched paired sample lengths: {len(candidate_vals)} vs {len(baseline_vals)}')
+    diffs = [float(c) - float(b) for c, b in zip(candidate_vals, baseline_vals)]
+    mean_diff = sum(diffs) / n
+    if n < 2:
+        ci95 = 0.0
+    else:
+        var = sum((d - mean_diff) ** 2 for d in diffs) / (n - 1)
+        ci95 = 1.96 * math.sqrt(var / n)
+    return {
+        'mean_diff': mean_diff,
+        'ci95_half': ci95,
+        'includes_zero': abs(mean_diff) <= ci95,
+    }
+
+
 def format_markdown_table(rows: List[Dict[str, Any]]) -> str:
     """Render main evaluation metrics as a clean Markdown comparison table."""
     header = (
-        '| Model | Sil. IoU | Render L1 | Render Grad L1 | Inner NME | '
-        'Face L1 | Mouth L1 | PSNR (dB) | SSIM (11x11) | DINOv2 Sim | GPU ms/img |'
+        '| Model | Sil. IoU | Render L1 | Render Grad L1 | Inner NME* | '
+        'Face L1 | Mouth L1 | PSNR (dB) | SSIM (11x11) | AlexNet Dist (blind) | DINOv2 Sim* | GPU ms/img |'
     )
-    sep = '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |'
+    sep = '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |'
     lines = [header, sep]
     for row in rows:
         iou_str = f"{row['silhouette_iou']:.4f}" if row['silhouette_iou'] is not None else '1.0000 (ref)'
         rl1_str = f"{row['render_l1']:.5f}" if row['render_l1'] is not None else '0.00000 (ref)'
         rg1_str = f"{row['render_grad_l1']:.5f}" if row.get('render_grad_l1') is not None else '0.00000 (ref)'
+        alex_str = f"{row['alexnet_dist']:.4f}" if row.get('alexnet_dist') is not None else 'n/a'
         dino_str = f"{row['dinov2_sim']:.4f}" if row.get('dinov2_sim') is not None else 'n/a'
         lines.append(
             f"| {row['label']} | {iou_str} | {rl1_str} | {rg1_str} | {row['inner_nme_mp']:.4f} | "
             f"{row['recon_face_l1']:.5f} | {row['recon_mouth_l1']:.5f} | "
-            f"{row['psnr_db']:.2f} | {row['ssim']:.4f} | {dino_str} | {row['gpu_latency_ms']:.2f} |"
+            f"{row['psnr_db']:.2f} | {row['ssim']:.4f} | {alex_str} | {dino_str} | {row['gpu_latency_ms']:.2f} |"
+        )
+    return '\n'.join(lines)
+
+
+def format_paired_delta_table(rows: List[Dict[str, Any]]) -> str:
+    """Render paired (GNM - SMIRK-FLAME) 95% confidence intervals to separate real gaps from ties."""
+    header = (
+        '| Model | ΔPSNR (dB) | ΔSSIM (11x11) | ΔFace L1 | ΔMouth L1 | ΔAlexNet Dist (blind) |'
+    )
+    sep = '| --- | ---: | ---: | ---: | ---: | ---: |'
+    lines = [header, sep]
+
+    def _fmt(entry: Dict[str, Any] | None, decimals: int) -> str:
+        if entry is None:
+            return 'n/a'
+        tag = ' (tie)' if entry['includes_zero'] else ''
+        return f"{entry['mean_diff']:+.{decimals}f} ± {entry['ci95_half']:.{decimals}f}{tag}"
+
+    for row in rows:
+        deltas = row.get('paired_delta_vs_flame')
+        if not deltas:
+            continue
+        lines.append(
+            f"| {row['label']} | {_fmt(deltas.get('psnr_db'), 3)} | "
+            f"{_fmt(deltas.get('ssim'), 4)} | {_fmt(deltas.get('recon_face_l1'), 5)} | "
+            f"{_fmt(deltas.get('recon_mouth_l1'), 5)} | {_fmt(deltas.get('alexnet_dist'), 4)} |"
         )
     return '\n'.join(lines)
 
@@ -216,6 +326,7 @@ def main() -> None:
     gnm_renderer = GNMRenderer(gnm).to(device).eval()
     default_camera = compute_neutral_camera(gnm, gnm_renderer.vertex_ids)
     semantic_loss_fn = None if args.no_dinov2 else DINOv2SemanticLoss().to(device).eval()
+    alexnet_metric_fn = None if args.no_alexnet else AlexNetPerceptualMetric().to(device).eval()
 
     full_dataset = FaceCropDataset(args.data_dir.resolve(), split=args.split, augment=False)
     if args.max_samples > 0 and args.max_samples < len(full_dataset):
@@ -231,9 +342,12 @@ def main() -> None:
     )
     print(f'Evaluating {len(eval_dataset)} samples from {args.data_dir} ({args.split})...', flush=True)
 
-    # Cache FLAME reference renders, masks, and baseline metrics first.
+    # Cache FLAME reference renders, masks, and per-sample baseline metrics first.
     flame_cache: List[Dict[str, torch.Tensor]] = []
-    flame_metrics = {'recon_l1': 0.0, 'mouth_l1': 0.0, 'psnr': 0.0, 'ssim': 0.0, 'dinov2_sim': 0.0}
+    flame_samples: Dict[str, List[float]] = {
+        'recon_face_l1': [], 'recon_mouth_l1': [], 'psnr_db': [], 'ssim': [], 'alexnet_dist': [],
+    }
+    flame_dinov2_sum = 0.0
     flame_nme_accum: Dict[str, float] = {'inner': 0.0, **{name: 0.0 for name, _ in LANDMARK_REGIONS}}
     flame_gpu_time = 0.0
     total_timed = 0
@@ -268,15 +382,17 @@ def main() -> None:
             flame_mask = (flame_render.abs().sum(dim=1, keepdim=True) > 0).float()
             mouth_mask = build_mouth_roi_mask_batch(mp_ndc) * flame_mask
 
-            reg_nmes = compute_region_nmes(flame_lm_ndc, mp_ndc)
-            for key, val in reg_nmes.items():
-                flame_nme_accum[key] += val * bsz
-            flame_metrics['recon_l1'] += float(masked_l1_loss(flame_recon, images, flame_mask).item()) * bsz
-            flame_metrics['mouth_l1'] += float(masked_l1_loss(flame_recon, images, mouth_mask).item()) * bsz
-            flame_metrics['psnr'] += compute_batch_psnr(flame_recon, images) * bsz
-            flame_metrics['ssim'] += compute_batch_ssim(flame_recon, images) * bsz
+            reg_nmes = compute_per_sample_region_nmes(flame_lm_ndc, mp_ndc)
+            for key, vec in reg_nmes.items():
+                flame_nme_accum[key] += float(vec.sum().item())
+            flame_samples['recon_face_l1'].extend(compute_per_sample_masked_l1(flame_recon, images, flame_mask).cpu().tolist())
+            flame_samples['recon_mouth_l1'].extend(compute_per_sample_masked_l1(flame_recon, images, mouth_mask).cpu().tolist())
+            flame_samples['psnr_db'].extend(compute_per_sample_psnr(flame_recon, images).cpu().tolist())
+            flame_samples['ssim'].extend(compute_per_sample_ssim(flame_recon, images).cpu().tolist())
+            if alexnet_metric_fn is not None:
+                flame_samples['alexnet_dist'].extend(alexnet_metric_fn(flame_recon, images, flame_mask).cpu().tolist())
             if semantic_loss_fn is not None:
-                flame_metrics['dinov2_sim'] += (1.0 - float(semantic_loss_fn(flame_recon, images, flame_mask).item())) * bsz
+                flame_dinov2_sum += (1.0 - float(semantic_loss_fn(flame_recon, images, flame_mask).item())) * bsz
             flame_cache.append({
                 'render': flame_render.cpu(),
                 'mask': flame_mask.cpu(),
@@ -291,11 +407,12 @@ def main() -> None:
         'render_grad_l1': None,
         'inner_nme_mp': flame_nme_accum['inner'] / n_eval,
         'region_nme_mp': {name: flame_nme_accum[name] / n_eval for name, _ in LANDMARK_REGIONS},
-        'recon_face_l1': flame_metrics['recon_l1'] / n_eval,
-        'recon_mouth_l1': flame_metrics['mouth_l1'] / n_eval,
-        'psnr_db': flame_metrics['psnr'] / n_eval,
-        'ssim': flame_metrics['ssim'] / n_eval,
-        'dinov2_sim': (flame_metrics['dinov2_sim'] / n_eval) if semantic_loss_fn is not None else None,
+        'recon_face_l1': sum(flame_samples['recon_face_l1']) / n_eval,
+        'recon_mouth_l1': sum(flame_samples['recon_mouth_l1']) / n_eval,
+        'psnr_db': sum(flame_samples['psnr_db']) / n_eval,
+        'ssim': sum(flame_samples['ssim']) / n_eval,
+        'alexnet_dist': (sum(flame_samples['alexnet_dist']) / n_eval) if alexnet_metric_fn is not None else None,
+        'dinov2_sim': (flame_dinov2_sum / n_eval) if semantic_loss_fn is not None else None,
         'gpu_latency_ms': (flame_gpu_time / max(1, total_timed)) * 1000.0,
     }]
 
@@ -307,9 +424,9 @@ def main() -> None:
         encoder = GNMEncoder(gnm, init_cam, restrict_facial_dims=restrict_facial_dims).to(device).eval()
         encoder.load_state_dict(ckpt.get('encoder_state_dict', ckpt), strict=True)
 
-        accum = {
-            'iou': 0.0, 'render_l1': 0.0, 'render_grad_l1': 0.0,
-            'recon_l1': 0.0, 'mouth_l1': 0.0, 'psnr': 0.0, 'ssim': 0.0, 'dinov2_sim': 0.0,
+        accum = {'iou': 0.0, 'render_l1': 0.0, 'render_grad_l1': 0.0, 'dinov2_sim': 0.0}
+        cand_samples: Dict[str, List[float]] = {
+            'recon_face_l1': [], 'recon_mouth_l1': [], 'psnr_db': [], 'ssim': [], 'alexnet_dist': [],
         }
         nme_accum: Dict[str, float] = {'inner': 0.0, **{name: 0.0 for name, _ in LANDMARK_REGIONS}}
         gnm_gpu_time = 0.0
@@ -344,23 +461,35 @@ def main() -> None:
                 gnm_recon = generator(torch.cat([gnm_render, masked_input], dim=1))
 
                 gnm_mask = (gnm_render.abs().sum(dim=1, keepdim=True) > 0).float()
-                mouth_mask = build_mouth_roi_mask_batch(mp_ndc) * gnm_mask
                 ref_render = flame_cache[step]['render'].to(device)
                 ref_mask = flame_cache[step]['mask'].to(device)
+                mouth_mask = build_mouth_roi_mask_batch(mp_ndc) * gnm_mask
                 union_mask = ((gnm_mask > 0) | (ref_mask > 0)).float()
 
-                reg_nmes = compute_region_nmes(gnm_lm_ndc, mp_ndc)
-                for key, val in reg_nmes.items():
-                    nme_accum[key] += val * bsz
+                reg_nmes = compute_per_sample_region_nmes(gnm_lm_ndc, mp_ndc)
+                for key, vec in reg_nmes.items():
+                    nme_accum[key] += float(vec.sum().item())
                 accum['iou'] += compute_silhouette_iou(gnm_mask, ref_mask) * bsz
                 accum['render_l1'] += float(masked_l1_loss(gnm_render, ref_render, union_mask).item()) * bsz
                 accum['render_grad_l1'] += float(masked_gradient_l1_loss(gnm_render, ref_render, union_mask).item()) * bsz
-                accum['recon_l1'] += float(masked_l1_loss(gnm_recon, images, gnm_mask).item()) * bsz
-                accum['mouth_l1'] += float(masked_l1_loss(gnm_recon, images, mouth_mask).item()) * bsz
-                accum['psnr'] += compute_batch_psnr(gnm_recon, images) * bsz
-                accum['ssim'] += compute_batch_ssim(gnm_recon, images) * bsz
+                cand_samples['recon_face_l1'].extend(compute_per_sample_masked_l1(gnm_recon, images, gnm_mask).cpu().tolist())
+                cand_samples['recon_mouth_l1'].extend(compute_per_sample_masked_l1(gnm_recon, images, mouth_mask).cpu().tolist())
+                cand_samples['psnr_db'].extend(compute_per_sample_psnr(gnm_recon, images).cpu().tolist())
+                cand_samples['ssim'].extend(compute_per_sample_ssim(gnm_recon, images).cpu().tolist())
+                if alexnet_metric_fn is not None:
+                    # Use shared ref_mask so FLAME and GNM are compared on identical spatial support.
+                    cand_samples['alexnet_dist'].extend(alexnet_metric_fn(gnm_recon, images, ref_mask).cpu().tolist())
                 if semantic_loss_fn is not None:
                     accum['dinov2_sim'] += (1.0 - float(semantic_loss_fn(gnm_recon, images, gnm_mask).item())) * bsz
+
+        paired_deltas: Dict[str, Any] = {
+            metric_key: summarize_paired_deltas(cand_samples[metric_key], flame_samples[metric_key])
+            for metric_key in ('psnr_db', 'ssim', 'recon_face_l1', 'recon_mouth_l1')
+        }
+        if alexnet_metric_fn is not None:
+            paired_deltas['alexnet_dist'] = summarize_paired_deltas(
+                cand_samples['alexnet_dist'], flame_samples['alexnet_dist']
+            )
 
         label = ckpt_resolved.parent.name if ckpt_resolved.name in {'best.pt', 'latest.pt'} else ckpt_resolved.stem
         results.append({
@@ -373,15 +502,19 @@ def main() -> None:
             'render_grad_l1': accum['render_grad_l1'] / n_eval,
             'inner_nme_mp': nme_accum['inner'] / n_eval,
             'region_nme_mp': {name: nme_accum[name] / n_eval for name, _ in LANDMARK_REGIONS},
-            'recon_face_l1': accum['recon_l1'] / n_eval,
-            'recon_mouth_l1': accum['mouth_l1'] / n_eval,
-            'psnr_db': accum['psnr'] / n_eval,
-            'ssim': accum['ssim'] / n_eval,
+            'recon_face_l1': sum(cand_samples['recon_face_l1']) / n_eval,
+            'recon_mouth_l1': sum(cand_samples['recon_mouth_l1']) / n_eval,
+            'psnr_db': sum(cand_samples['psnr_db']) / n_eval,
+            'ssim': sum(cand_samples['ssim']) / n_eval,
+            'alexnet_dist': (sum(cand_samples['alexnet_dist']) / n_eval) if alexnet_metric_fn is not None else None,
             'dinov2_sim': (accum['dinov2_sim'] / n_eval) if semantic_loss_fn is not None else None,
+            'paired_delta_vs_flame': paired_deltas,
             'gpu_latency_ms': (gnm_gpu_time / max(1, timed_imgs)) * 1000.0,
         })
 
     print('\n' + format_markdown_table(results) + '\n', flush=True)
+    print('* Note: Inner NME (MediaPipe) and DINOv2 Sim are optimized during Stage 2 training; AlexNet Dist is blind.\n', flush=True)
+    print(f'Paired Δ vs. SMIRK-FLAME (mean ± 95% CI, N={n_eval}):\n' + format_paired_delta_table(results) + '\n', flush=True)
     print('Per-Region MediaPipe NME Breakdown:\n' + format_region_nme_table(results) + '\n', flush=True)
 
     if args.out_json is not None:
