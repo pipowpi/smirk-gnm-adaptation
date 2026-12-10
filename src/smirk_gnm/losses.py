@@ -248,9 +248,29 @@ class DINOv2SemanticLoss(nn.Module):
         super().__init__()
         import timm
 
-        self.backbone = timm.create_model(
-            model_name, pretrained=True, num_classes=0, dynamic_img_size=True
-        ).eval()
+        try:
+            self.backbone = timm.create_model(
+                model_name, pretrained=True, num_classes=0, dynamic_img_size=True
+            ).eval()
+        except RuntimeError:
+            # Older timm's has_hf_hub() fails against huggingface_hub>=1.x/2.x;
+            # fetch the exact timm weights directly via hf_hub_download instead.
+            from huggingface_hub import hf_hub_download
+
+            self.backbone = timm.create_model(
+                model_name, pretrained=False, num_classes=0, dynamic_img_size=True
+            ).eval()
+            repo_id = f'timm/{model_name}'
+            try:
+                from safetensors.torch import load_file
+
+                weights_path = hf_hub_download(repo_id=repo_id, filename='model.safetensors')
+                state = load_file(weights_path)
+            except Exception:
+                weights_path = hf_hub_download(repo_id=repo_id, filename='pytorch_model.bin')
+                state = torch.load(weights_path, map_location='cpu')
+            state = {k: v for k, v in state.items() if not k.startswith('head.')}
+            self.backbone.load_state_dict(state, strict=True)
         for param in self.backbone.parameters():
             param.requires_grad_(False)
         self.register_buffer('mean', torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))

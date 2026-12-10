@@ -465,6 +465,15 @@
       "fix": "Implemented fixed FEED expression template bank (--cycle-bank via scripts/build_expression_bank.py) with frozen anchor_encoder fallback, GNM vertex pixel transfer (transfer_sparse_face_pixels), 10% zero-expression templates, and calibrated cycle_weight=0.002 in stage2_selfsup_smirk_cycle.json.",
       "commit": "ce1ddde",
       "regression_test": "tests/test_pixel_transfer.py"
+    },
+    {
+      "id": "BUG-017",
+      "date": "2026-12-09",
+      "symptom": "DINOv2SemanticLoss raised RuntimeError: Hugging Face hub model specified but package not installed even though huggingface_hub==2.6.0 was installed.",
+      "root_cause": "Older timm's timm.models._hub.has_hf_hub() fails its top-level import check against huggingface_hub 2.x and misreports the package as missing.",
+      "fix": "Added a direct huggingface_hub.hf_hub_download fallback (model.safetensors with pytorch_model.bin fallback) into timm.create_model(..., pretrained=False) inside DINOv2SemanticLoss.__init__.",
+      "commit": "pending",
+      "regression_test": "scripts/train_encoder.py --config configs/experiments/stage2_from_s1exp_semantic.json"
     }
   ]
 }
