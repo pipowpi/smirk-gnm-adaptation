@@ -26,7 +26,12 @@ sys.path.insert(0, str(REPO_ROOT / 'src'))
 
 from smirk_gnm.dataset import FaceCropDataset, build_gnm_masked_input, pixels_to_ndc
 from smirk_gnm.env import git_metadata, resolve_project_paths
-from smirk_gnm.losses import build_mouth_roi_mask_batch, masked_l1_loss
+from smirk_gnm.losses import (
+    DINOv2SemanticLoss,
+    build_mouth_roi_mask_batch,
+    masked_gradient_l1_loss,
+    masked_l1_loss,
+)
 from smirk_gnm.runtime import (
     bootstrap_external_repos,
     create_face_hull_mask,
@@ -67,6 +72,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--gnm-model', type=Path, default=defaults['gnm_model'])
     parser.add_argument('--smirk-checkpoint', type=Path, default=defaults['smirk_checkpoint'])
     parser.add_argument('--flame-model', type=Path, default=defaults['flame_model'])
+    parser.add_argument('--no-dinov2', action='store_true', help='Skip frozen DINOv2 semantic similarity metric')
     parser.add_argument('--device', choices=['cuda', 'cpu'], default='cuda')
     parser.add_argument('--seed', type=int, default=42)
     return parser.parse_args()
@@ -131,18 +137,20 @@ def compute_silhouette_iou(mask_a: torch.Tensor, mask_b: torch.Tensor) -> float:
 def format_markdown_table(rows: List[Dict[str, Any]]) -> str:
     """Render main evaluation metrics as a clean Markdown comparison table."""
     header = (
-        '| Model | Sil. IoU | Render L1 | Inner NME | '
-        'Face L1 | Mouth L1 | PSNR (dB) | SSIM (11x11) | GPU ms/img |'
+        '| Model | Sil. IoU | Render L1 | Render Grad L1 | Inner NME | '
+        'Face L1 | Mouth L1 | PSNR (dB) | SSIM (11x11) | DINOv2 Sim | GPU ms/img |'
     )
-    sep = '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |'
+    sep = '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |'
     lines = [header, sep]
     for row in rows:
         iou_str = f"{row['silhouette_iou']:.4f}" if row['silhouette_iou'] is not None else '1.0000 (ref)'
         rl1_str = f"{row['render_l1']:.5f}" if row['render_l1'] is not None else '0.00000 (ref)'
+        rg1_str = f"{row['render_grad_l1']:.5f}" if row.get('render_grad_l1') is not None else '0.00000 (ref)'
+        dino_str = f"{row['dinov2_sim']:.4f}" if row.get('dinov2_sim') is not None else 'n/a'
         lines.append(
-            f"| {row['label']} | {iou_str} | {rl1_str} | {row['inner_nme_mp']:.4f} | "
+            f"| {row['label']} | {iou_str} | {rl1_str} | {rg1_str} | {row['inner_nme_mp']:.4f} | "
             f"{row['recon_face_l1']:.5f} | {row['recon_mouth_l1']:.5f} | "
-            f"{row['psnr_db']:.2f} | {row['ssim']:.4f} | {row['gpu_latency_ms']:.2f} |"
+            f"{row['psnr_db']:.2f} | {row['ssim']:.4f} | {dino_str} | {row['gpu_latency_ms']:.2f} |"
         )
     return '\n'.join(lines)
 
@@ -207,6 +215,7 @@ def main() -> None:
     preload_gnm_landmarks_on_device(gnm, landmark_type, device)
     gnm_renderer = GNMRenderer(gnm).to(device).eval()
     default_camera = compute_neutral_camera(gnm, gnm_renderer.vertex_ids)
+    semantic_loss_fn = None if args.no_dinov2 else DINOv2SemanticLoss().to(device).eval()
 
     full_dataset = FaceCropDataset(args.data_dir.resolve(), split=args.split, augment=False)
     if args.max_samples > 0 and args.max_samples < len(full_dataset):
@@ -224,7 +233,7 @@ def main() -> None:
 
     # Cache FLAME reference renders, masks, and baseline metrics first.
     flame_cache: List[Dict[str, torch.Tensor]] = []
-    flame_metrics = {'recon_l1': 0.0, 'mouth_l1': 0.0, 'psnr': 0.0, 'ssim': 0.0}
+    flame_metrics = {'recon_l1': 0.0, 'mouth_l1': 0.0, 'psnr': 0.0, 'ssim': 0.0, 'dinov2_sim': 0.0}
     flame_nme_accum: Dict[str, float] = {'inner': 0.0, **{name: 0.0 for name, _ in LANDMARK_REGIONS}}
     flame_gpu_time = 0.0
     total_timed = 0
@@ -266,6 +275,8 @@ def main() -> None:
             flame_metrics['mouth_l1'] += float(masked_l1_loss(flame_recon, images, mouth_mask).item()) * bsz
             flame_metrics['psnr'] += compute_batch_psnr(flame_recon, images) * bsz
             flame_metrics['ssim'] += compute_batch_ssim(flame_recon, images) * bsz
+            if semantic_loss_fn is not None:
+                flame_metrics['dinov2_sim'] += (1.0 - float(semantic_loss_fn(flame_recon, images, flame_mask).item())) * bsz
             flame_cache.append({
                 'render': flame_render.cpu(),
                 'mask': flame_mask.cpu(),
@@ -277,12 +288,14 @@ def main() -> None:
         'checkpoint': str(args.smirk_checkpoint.resolve()),
         'silhouette_iou': None,
         'render_l1': None,
+        'render_grad_l1': None,
         'inner_nme_mp': flame_nme_accum['inner'] / n_eval,
         'region_nme_mp': {name: flame_nme_accum[name] / n_eval for name, _ in LANDMARK_REGIONS},
         'recon_face_l1': flame_metrics['recon_l1'] / n_eval,
         'recon_mouth_l1': flame_metrics['mouth_l1'] / n_eval,
         'psnr_db': flame_metrics['psnr'] / n_eval,
         'ssim': flame_metrics['ssim'] / n_eval,
+        'dinov2_sim': (flame_metrics['dinov2_sim'] / n_eval) if semantic_loss_fn is not None else None,
         'gpu_latency_ms': (flame_gpu_time / max(1, total_timed)) * 1000.0,
     }]
 
@@ -294,7 +307,10 @@ def main() -> None:
         encoder = GNMEncoder(gnm, init_cam, restrict_facial_dims=restrict_facial_dims).to(device).eval()
         encoder.load_state_dict(ckpt.get('encoder_state_dict', ckpt), strict=True)
 
-        accum = {'iou': 0.0, 'render_l1': 0.0, 'recon_l1': 0.0, 'mouth_l1': 0.0, 'psnr': 0.0, 'ssim': 0.0}
+        accum = {
+            'iou': 0.0, 'render_l1': 0.0, 'render_grad_l1': 0.0,
+            'recon_l1': 0.0, 'mouth_l1': 0.0, 'psnr': 0.0, 'ssim': 0.0, 'dinov2_sim': 0.0,
+        }
         nme_accum: Dict[str, float] = {'inner': 0.0, **{name: 0.0 for name, _ in LANDMARK_REGIONS}}
         gnm_gpu_time = 0.0
         timed_imgs = 0
@@ -338,10 +354,13 @@ def main() -> None:
                     nme_accum[key] += val * bsz
                 accum['iou'] += compute_silhouette_iou(gnm_mask, ref_mask) * bsz
                 accum['render_l1'] += float(masked_l1_loss(gnm_render, ref_render, union_mask).item()) * bsz
+                accum['render_grad_l1'] += float(masked_gradient_l1_loss(gnm_render, ref_render, union_mask).item()) * bsz
                 accum['recon_l1'] += float(masked_l1_loss(gnm_recon, images, gnm_mask).item()) * bsz
                 accum['mouth_l1'] += float(masked_l1_loss(gnm_recon, images, mouth_mask).item()) * bsz
                 accum['psnr'] += compute_batch_psnr(gnm_recon, images) * bsz
                 accum['ssim'] += compute_batch_ssim(gnm_recon, images) * bsz
+                if semantic_loss_fn is not None:
+                    accum['dinov2_sim'] += (1.0 - float(semantic_loss_fn(gnm_recon, images, gnm_mask).item())) * bsz
 
         label = ckpt_resolved.parent.name if ckpt_resolved.name in {'best.pt', 'latest.pt'} else ckpt_resolved.stem
         results.append({
@@ -351,12 +370,14 @@ def main() -> None:
             'stage': ckpt.get('stage'),
             'silhouette_iou': accum['iou'] / n_eval,
             'render_l1': accum['render_l1'] / n_eval,
+            'render_grad_l1': accum['render_grad_l1'] / n_eval,
             'inner_nme_mp': nme_accum['inner'] / n_eval,
             'region_nme_mp': {name: nme_accum[name] / n_eval for name, _ in LANDMARK_REGIONS},
             'recon_face_l1': accum['recon_l1'] / n_eval,
             'recon_mouth_l1': accum['mouth_l1'] / n_eval,
             'psnr_db': accum['psnr'] / n_eval,
             'ssim': accum['ssim'] / n_eval,
+            'dinov2_sim': (accum['dinov2_sim'] / n_eval) if semantic_loss_fn is not None else None,
             'gpu_latency_ms': (gnm_gpu_time / max(1, timed_imgs)) * 1000.0,
         })
 
