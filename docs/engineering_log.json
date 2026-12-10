@@ -292,6 +292,15 @@
       "ref": "feat/gnm-encoder-training",
       "summary": "Completed 10-epoch Stage 2 control ablation stage2_selfsup_brow_only (GPU 1, brow_detail_weight=4.0, cycle_weight=0.0, resuming stage1_teacher_celeba_ffhq_20k/best.pt): Ep 1 val_total=0.09509 val_recon=0.04562 val_lm=0.00194 val_lip=0.00066 val_brow=0.00209 val_perc=0.2708 replay_lm=0.00053 (251.7s) -> Ep 9 (best) val_total=0.08784 val_recon=0.04540 val_lm=0.00140 val_lip=0.00041 val_brow=0.00101 (-51.7%), val_perc=0.2745 replay_lm=0.00044 (252.9s). Matched stage2_selfsup_feed on val_lm/val_lip while halving val_brow, confirming brow_detail_loss is well-scaled and isolating BUG-016 strictly to uncalibrated self-rolled cycle_weight=0.05.",
       "reason": "Isolate brow_detail_loss cleanly from BUG-016 to complete the 3-way Stage 2 ablation."
+    },
+    {
+      "id": "STEP-028",
+      "date": "2026-12-09",
+      "type": "experiment",
+      "commit": "ce1ddde",
+      "ref": "feat/gnm-encoder-training",
+      "summary": "Verified 36/36 tests on server and completed 10-epoch Option A run stage2_from_s1exp_smirk_cycle (GPU 0, fixed 2,000-template FEED bank mean_norm=82.86, GNM vertex pixel transfer, cycle_weight=0.002, brow_detail_weight=4.0, 8k CelebA+FFHQ replay, resuming stage1_teacher_expressive/best.pt): Ep 1 train_total=0.11693 val_total=0.10464 val_recon=0.04699 val_lm=0.00210 val_lip=0.00081 val_brow=0.00239 val_cyc=2.63346 val_perc=0.2715 replay_recon=0.05820 replay_lm=0.00070 -> Ep 4 (best val_total=0.09986, val_cyc=1.23722) -> Ep 10 train_total=0.09370 val_total=0.10057 val_recon=0.04521 val_lm=0.00148 val_lip=0.00074 val_brow=0.00294 val_cyc=1.83871 val_perc=0.2647 (lowest perceptual loss of any Stage 2 run) replay_recon=0.05647 replay_lm=0.00061. Completely eliminated BUG-016 collapse.",
+      "reason": "Validate fixed-template SMIRK-style cycle consistency with GNM vertex pixel transfer on top of stage1_teacher_expressive."
     }
   ],
   "bugs": [
