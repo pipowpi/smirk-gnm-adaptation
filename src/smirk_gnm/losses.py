@@ -293,6 +293,39 @@ def mesh_laplacian_delta_loss(
     return lap.square().sum() / denom
 
 
+def contact_geometry_loss(
+    expr_lm3d: Tensor,
+    neutral_lm3d: Tensor,
+    scale: float = 1.0,
+    z_gate_tau: float = 0.03,
+) -> Tensor:
+    """Canonical 3D cross-boundary lip & eyelid non-penetration and closed-contact depth alignment.
+
+    Supervises opposing eyelid (``37,38,43,44`` vs ``41,40,47,46``) and inner-lip
+    (``61,62,63`` vs ``67,66,65``) pairs in canonical zero-pose 3D space (normalized by
+    ``scale``):
+    1. Vertical non-penetration hinge: penalizes ``ReLU(-dY / scale)^2`` when upper
+       crosses below lower, with zero penalty when open or cleanly touching.
+    2. Closed-contact Z-shear alignment: gated by detached ``exp(-ReLU(dY / scale) / tau)``,
+       penalizes expression-induced depth shear ``((dZ - dZ_neutral) / scale)^2`` when
+       lips or eyelids are closed, preventing orthographic-blind Z drift while leaving
+       wide-open expressions unconstrained and giving exact zero loss at neutral.
+    """
+    if scale <= 0.0:
+        raise ValueError(f'scale must be positive, got {scale}')
+    dy = (expr_lm3d[:, EYE_LIP_UPPER_IDS, 1] - expr_lm3d[:, EYE_LIP_LOWER_IDS, 1]) / float(scale)
+    dz = (expr_lm3d[:, EYE_LIP_UPPER_IDS, 2] - expr_lm3d[:, EYE_LIP_LOWER_IDS, 2]) / float(scale)
+    dz_neutral = (
+        neutral_lm3d[:, EYE_LIP_UPPER_IDS, 2] - neutral_lm3d[:, EYE_LIP_LOWER_IDS, 2]
+    ).detach() / float(scale)
+
+    pen_loss = F.relu(-dy).square().mean()
+    # Detach close_gate so Z-alignment gradients fix depth shear rather than forcing closed lips open.
+    close_gate = torch.exp(-F.relu(dy).detach() / float(z_gate_tau))
+    z_align_loss = (close_gate * (dz - dz_neutral).square()).mean()
+    return pen_loss + z_align_loss
+
+
 class VGGPerceptualLoss(nn.Module):
     """Frozen multi-scale VGG16 perceptual L1 loss for self-supervised Stage 2 training."""
 

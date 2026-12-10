@@ -46,6 +46,7 @@ from smirk_gnm.losses import (
     build_midface_roi_mask_batch,
     build_mouth_roi_mask_batch,
     build_uniform_laplacian_edges,
+    contact_geometry_loss,
     default_landmark_weights,
     gnm_parameter_prior,
     inner_face_landmark_weights,
@@ -132,6 +133,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--expr-prior-weight', type=float, default=cfg.get('expr_prior_weight', 3e-5), help='Gaussian L2 prior weight on GNM expression coefficients (default 3e-5; raise to ~5e-3 to regularize 350-dim Stage 2)')
     parser.add_argument('--detail-huber-beta', type=float, default=cfg.get('detail_huber_beta', 0.0), help='If > 0, use L2-calibrated Smooth-L1 (Huber) beta in NDC for Stage 2 lip/eye and scrunch detail losses (e.g. 0.02)')
     parser.add_argument('--laplacian-weight', type=float, default=cfg.get('laplacian_weight', 0.0), help='Weight for mesh-space discrete Laplacian smoothness ||L ΔV||^2 on canonical expression displacement (e.g. 500.0 or 1500.0)')
+    parser.add_argument('--contact-weight', type=float, default=cfg.get('contact_weight', 0.0), help='Weight for canonical 3D cross-boundary lip/eyelid non-penetration and closed-contact Z-shear alignment (e.g. 30.0)')
     parser.add_argument('--full-dims', action='store_true', default=cfg.get('full_dims', False), help='Predict all 253/383 GNM dims instead of 170/350 facial subspace')
     parser.add_argument('--device', choices=['cuda', 'cpu'], default=cfg.get('device', 'cuda'))
     parser.add_argument('--seed', type=int, default=cfg.get('seed', 42))
@@ -253,6 +255,8 @@ def compute_batch_losses(
     detail_huber_beta: float = 0.0,
     laplacian_weight: float = 0.0,
     laplacian_buffers: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, float]] = None,
+    contact_weight: float = 0.0,
+    face_scale: float = 1.0,
     mask_seed: Optional[int] = None,
     teacher_encoder: Optional[torch.nn.Module] = None,
     flame: Optional[torch.nn.Module] = None,
@@ -291,12 +295,13 @@ def compute_batch_losses(
         expression_weight=expr_prior_weight,
     )
     laplacian_loss = images.new_zeros(())
-    if laplacian_weight > 0.0 and laplacian_buffers is not None:
-        lap_src, lap_dst, lap_inv_deg, lap_scale = laplacian_buffers
+    contact_loss = images.new_zeros(())
+    need_canon = (laplacian_weight > 0.0 and laplacian_buffers is not None) or contact_weight > 0.0
+    if need_canon:
         zero_rot = torch.zeros_like(params['rotations'])
         zero_trans = torch.zeros_like(params['translation'])
         id_det = params['identity'].detach()
-        verts_expr_canon, _ = gnm.vertices_and_landmarks(
+        verts_expr_canon, lm_expr_canon = gnm.vertices_and_landmarks(
             landmark_type,
             identity=id_det,
             expression=params['expression'],
@@ -304,17 +309,21 @@ def compute_batch_losses(
             translation=zero_trans,
         )
         with torch.no_grad():
-            verts_neut_canon, _ = gnm.vertices_and_landmarks(
+            verts_neut_canon, lm_neut_canon = gnm.vertices_and_landmarks(
                 landmark_type,
                 identity=id_det,
                 expression=torch.zeros_like(params['expression']),
                 rotations=zero_rot,
                 translation=zero_trans,
             )
-        delta_v = (verts_expr_canon - verts_neut_canon)[:, gnm_renderer.vertex_ids]
-        laplacian_loss = mesh_laplacian_delta_loss(
-            delta_v, lap_src, lap_dst, lap_inv_deg, scale=lap_scale
-        )
+        if laplacian_weight > 0.0 and laplacian_buffers is not None:
+            lap_src, lap_dst, lap_inv_deg, lap_scale = laplacian_buffers
+            delta_v = (verts_expr_canon - verts_neut_canon)[:, gnm_renderer.vertex_ids]
+            laplacian_loss = mesh_laplacian_delta_loss(
+                delta_v, lap_src, lap_dst, lap_inv_deg, scale=lap_scale
+            )
+        if contact_weight > 0.0:
+            contact_loss = contact_geometry_loss(lm_expr_canon, lm_neut_canon, scale=face_scale)
     recon_l1 = masked_l1_loss(gnm_recon, images, gnm_mask) + 0.25 * masked_l1_loss(gnm_recon, images)
     recon_grad = masked_gradient_l1_loss(gnm_recon, images, gnm_mask)
     recon_perceptual = (
@@ -373,6 +382,7 @@ def compute_batch_losses(
             + perceptual_weight * recon_perceptual
             + semantic_weight * recon_semantic
             + laplacian_weight * laplacian_loss
+            + contact_weight * contact_loss
             + prior_loss
         )
         metrics = {
@@ -388,6 +398,7 @@ def compute_batch_losses(
             'perceptual': float(recon_perceptual.item()),
             'semantic': float(recon_semantic.item()),
             'laplacian': float(laplacian_loss.item()),
+            'contact': float(contact_loss.item()),
             'prior': float(prior_loss.item()),
         }
         visuals['teacher_renders'] = teacher_render
@@ -471,6 +482,7 @@ def compute_batch_losses(
         + cycle_weight * cycle_loss
         + stage1_anchor_weight * anchor_loss
         + laplacian_weight * laplacian_loss
+        + contact_weight * contact_loss
         + prior_loss
     )
     metrics = {
@@ -486,6 +498,7 @@ def compute_batch_losses(
         'cycle': float(cycle_loss.item()),
         'anchor': float(anchor_loss.item()),
         'laplacian': float(laplacian_loss.item()),
+        'contact': float(contact_loss.item()),
         'prior': float(prior_loss.item()),
     }
     return total, metrics, visuals
@@ -535,14 +548,14 @@ def main() -> None:
 
     gnm_renderer = GNMRenderer(gnm).to(device).eval()
     initial_camera = compute_neutral_camera(gnm, gnm_renderer.vertex_ids)
+    neutral_face = gnm.template_vertex_positions.detach()[gnm_renderer.vertex_ids]
+    face_scale = float((neutral_face.amax(dim=0) - neutral_face.amin(dim=0))[:2].max().item())
     laplacian_buffers: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, float]] = None
     if args.laplacian_weight > 0.0:
         lap_src, lap_dst, lap_inv_deg = build_uniform_laplacian_edges(
             gnm_renderer.faces, num_vertices=int(gnm_renderer.vertex_ids.numel())
         )
-        neutral_face = gnm.template_vertex_positions.detach()[gnm_renderer.vertex_ids]
-        lap_scale = float((neutral_face.amax(dim=0) - neutral_face.amin(dim=0))[:2].max().item())
-        laplacian_buffers = (lap_src, lap_dst, lap_inv_deg, lap_scale)
+        laplacian_buffers = (lap_src, lap_dst, lap_inv_deg, face_scale)
 
     encoder = GNMEncoder(
         gnm, initial_camera, restrict_facial_dims=not args.full_dims
@@ -689,6 +702,7 @@ def main() -> None:
         'expr_prior_weight': args.expr_prior_weight,
         'detail_huber_beta': args.detail_huber_beta,
         'laplacian_weight': args.laplacian_weight,
+        'contact_weight': args.contact_weight,
         'train_samples': len(train_dataset),
         'replay_samples': replay_samples,
         'val_samples': len(val_dataset),
@@ -777,6 +791,8 @@ def main() -> None:
                 detail_huber_beta=args.detail_huber_beta,
                 laplacian_weight=args.laplacian_weight,
                 laplacian_buffers=laplacian_buffers,
+                contact_weight=args.contact_weight,
+                face_scale=face_scale,
                 mask_seed=None,
                 teacher_encoder=teacher_encoder,
                 flame=flame,
@@ -835,6 +851,8 @@ def main() -> None:
                     detail_huber_beta=args.detail_huber_beta,
                     laplacian_weight=args.laplacian_weight,
                     laplacian_buffers=laplacian_buffers,
+                    contact_weight=args.contact_weight,
+                    face_scale=face_scale,
                     mask_seed=args.seed * 10000 + val_steps,
                     teacher_encoder=teacher_encoder,
                     flame=flame,
@@ -885,6 +903,8 @@ def main() -> None:
                         detail_huber_beta=args.detail_huber_beta,
                         laplacian_weight=args.laplacian_weight,
                         laplacian_buffers=laplacian_buffers,
+                        contact_weight=args.contact_weight,
+                        face_scale=face_scale,
                         mask_seed=args.seed * 20000 + rep_steps,
                         teacher_encoder=teacher_encoder,
                         flame=flame,
@@ -942,6 +962,7 @@ def main() -> None:
                 f' val_cyc={val_avg["cycle"]:.5f} val_perc={val_avg["perceptual"]:.4f}'
                 f' val_sem={val_avg["semantic"]:.4f} val_anc={val_avg["anchor"]:.5f}'
                 + (f' val_lap={val_avg["laplacian"]:.2e}' if args.laplacian_weight > 0.0 else '')
+                + (f' val_cnt={val_avg["contact"]:.2e}' if args.contact_weight > 0.0 else '')
             )
         else:
             extra = (

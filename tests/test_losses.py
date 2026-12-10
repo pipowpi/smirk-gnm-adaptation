@@ -14,6 +14,7 @@ try:
         build_midface_roi_mask_batch,
         build_mouth_roi_mask_batch,
         build_uniform_laplacian_edges,
+        contact_geometry_loss,
         default_landmark_weights,
         gnm_parameter_prior,
         landmark_reprojection_mse,
@@ -158,6 +159,32 @@ class TestLossHelpers(unittest.TestCase):
         loss_s1.backward()
         self.assertTrue(torch.isfinite(spike.grad).all())
         self.assertGreater(float(spike.grad[:, 0, 2].abs().sum().item()), 0.0)
+
+    def test_contact_geometry_loss_zero_at_neutral_and_penalizes_y_inversion_and_z_shear(self) -> None:
+        neutral = torch.zeros((2, 68, 3))
+        neutral[:, [37, 38, 43, 44, 61, 62, 63], 1] = 0.05
+        neutral[:, [37, 38, 43, 44, 61, 62, 63], 2] = 0.01
+        self.assertAlmostEqual(float(contact_geometry_loss(neutral, neutral, scale=1.0).item()), 0.0, places=6)
+
+        # Closed lips with Z-shear incur Z-alignment penalty without pushing Y open.
+        z_shear = neutral.clone()
+        z_shear[:, [61, 62, 63], 1] = 0.002
+        z_shear[:, [61, 62, 63], 2] = 0.03
+        z_shear = z_shear.detach().requires_grad_(True)
+        loss_z = contact_geometry_loss(z_shear, neutral, scale=1.0)
+        self.assertGreater(float(loss_z.item()), 0.0)
+        loss_z.backward()
+        self.assertEqual(float(z_shear.grad[:, [61, 62, 63], 1].abs().sum().item()), 0.0)
+        self.assertGreater(float(z_shear.grad[:, [61, 62, 63], 2].abs().sum().item()), 0.0)
+
+        # Inverted Y (upper below lower) incurs Y non-penetration gradient.
+        inv_y = neutral.clone()
+        inv_y[:, [61, 62, 63], 1] = -0.02
+        inv_y = inv_y.detach().requires_grad_(True)
+        loss_y = contact_geometry_loss(inv_y, neutral, scale=1.0)
+        self.assertGreater(float(loss_y.item()), 0.0)
+        loss_y.backward()
+        self.assertGreater(float(inv_y.grad[:, [61, 62, 63], 1].abs().sum().item()), 0.0)
 
 
 if __name__ == '__main__':
