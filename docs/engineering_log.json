@@ -328,6 +328,15 @@
       "ref": "feat/gnm-encoder-training",
       "summary": "Completed parallel 2-GPU CV upgrade runs and dual-split evaluation (300 samples each on unseen FEED val and held-out CelebA+FFHQ val) plus visual audit on test_image1/test_image2. GPU 0 stage1_teacher_robust_aug (15 ep, best Ep 15: val_total=0.06953, val_rl1=0.03001, val_lip=0.00017, val_brow=0.00011, val_scr=0.00022 [-75.8%], replay_lm=0.00030) became the first Stage 1 model to beat SMIRK-FLAME on unseen FEED val across Face L1 (0.03981 vs 0.04026), Mouth L1 (0.04774 vs 0.04785), PSNR (27.11 vs 27.06 dB), and SSIM (0.8628 vs 0.8627) while tying FLAME on Inner NME (0.0678, improving every region over stage1_teacher_expressive including Nose 0.0756->0.0726) with 0.9644 Sil IoU and clean clay geometry on test_image2. GPU 1 stage2_from_s1exp_semantic (10 ep, best Ep 10: val_total=0.09004, val_recon=0.04489, val_perc=0.2666, val_sem=0.0521, replay_recon=0.05607) achieved the best Nose NME of all models on both splits (0.0575 FEED vs 0.0602 brow_only / 0.0650 FLAME; 0.0410 CelebA+FFHQ tying FLAME), best CelebA+FFHQ Brows NME (0.0440), recovered +0.62%/+0.70% Sil IoU (0.9397 FEED / 0.9515 CelebA+FFHQ) and cut Render L1 by ~6% (0.05818 / 0.04881) while tying top FEED PSNR/SSIM (27.18 dB / 0.8634) at 3.15 ms/img.",
       "reason": "Validate robust affine/occlusion augmentation, nose-mouth scrunch supervision, and frozen DINOv2 semantic loss quantitatively and visually under strictly unchanged MobileNetV3 inference architecture."
+    },
+    {
+      "id": "STEP-032",
+      "date": "2026-12-10",
+      "type": "milestone",
+      "commit": "cf2f6a3",
+      "ref": "feat/gnm-encoder-training",
+      "summary": "Completed final 2-GPU runs (stage2_from_s1robust_semantic Ep 10 best val_total=0.08998, val_recon=0.04475, val_sem=0.0518, replay_recon=0.05599; stage1_teacher_midface_crease Ep 13 best val_total=0.08673, val_rl1=0.03168), upgraded dual-split evaluation with Render Grad L1 and non-circular DINOv2 Sim (300 samples each on unseen FEED val and held-out CelebA+FFHQ val), and audited 8-face report gallery (final_comparison_gallery.png: test_image1, test_image2, 3 FEED val, 3 CelebA+FFHQ val). stage2_from_s1robust_semantic emerged as the top overall zero-FLAME Stage 2 model: on unseen FEED val it tied SMIRK-FLAME on DINOv2 Sim (0.9473 vs 0.9473), beat SMIRK-FLAME on PSNR (27.20 vs 27.12 dB), SSIM (0.8643 vs 0.8631), and Face L1 (0.03951 vs 0.03989), cut Inner NME by 30.8% (0.0469 vs 0.0678), and beat stage2_from_s1exp_semantic on Sil IoU (0.9416 vs 0.9397) and Render L1 (0.05642 vs 0.05818); on held-out CelebA+FFHQ val it achieved 0.9516 Sil IoU, 0.04822 Render L1, 0.0299 Inner NME (Brows 0.0433, Eyes 0.0217, Inner Lips 0.0233), 25.25 dB PSNR, 0.8378 SSIM, and 0.9345 DINOv2 Sim (vs FLAME 0.9357). stage1_teacher_midface_crease improved FEED lip NME (0.0689/0.0646) but degraded Sil IoU (0.9578 vs 0.9644), Render Grad L1 (0.01344 vs 0.01302), and CelebA+FFHQ metrics without visibly sharpening Michael's nasolabial creases, confirming stage1_teacher_robust_aug as the best Stage 1 checkpoint and stage1_teacher_midface_crease as a negative ablation.",
+      "reason": "Establish non-circular DINOv2 semantic parity with SMIRK-FLAME, sign off multi-face visual quality across OOD/FEED/CelebA+FFHQ, and lock in hero Stage 1 (stage1_teacher_robust_aug) and Stage 2 (stage2_from_s1robust_semantic) checkpoints."
     }
   ],
   "bugs": [
@@ -481,7 +490,7 @@
       "symptom": "DINOv2SemanticLoss raised RuntimeError: Hugging Face hub model specified but package not installed even though huggingface_hub==2.6.0 was installed.",
       "root_cause": "Older timm's timm.models._hub.has_hf_hub() fails its top-level import check against huggingface_hub 2.x and misreports the package as missing.",
       "fix": "Added a direct huggingface_hub.hf_hub_download fallback (model.safetensors with pytorch_model.bin fallback) into timm.create_model(..., pretrained=False) inside DINOv2SemanticLoss.__init__.",
-      "commit": "pending",
+      "commit": "d04d9b2",
       "regression_test": "scripts/train_encoder.py --config configs/experiments/stage2_from_s1exp_semantic.json"
     }
   ]
