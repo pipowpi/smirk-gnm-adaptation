@@ -301,6 +301,15 @@
       "ref": "feat/gnm-encoder-training",
       "summary": "Verified 36/36 tests on server and completed 10-epoch Option A run stage2_from_s1exp_smirk_cycle (GPU 0, fixed 2,000-template FEED bank mean_norm=82.86, GNM vertex pixel transfer, cycle_weight=0.002, brow_detail_weight=4.0, 8k CelebA+FFHQ replay, resuming stage1_teacher_expressive/best.pt): Ep 1 train_total=0.11693 val_total=0.10464 val_recon=0.04699 val_lm=0.00210 val_lip=0.00081 val_brow=0.00239 val_cyc=2.63346 val_perc=0.2715 replay_recon=0.05820 replay_lm=0.00070 -> Ep 4 (best val_total=0.09986, val_cyc=1.23722) -> Ep 10 train_total=0.09370 val_total=0.10057 val_recon=0.04521 val_lm=0.00148 val_lip=0.00074 val_brow=0.00294 val_cyc=1.83871 val_perc=0.2647 (lowest perceptual loss of any Stage 2 run) replay_recon=0.05647 replay_lm=0.00061. Completely eliminated BUG-016 collapse.",
       "reason": "Validate fixed-template SMIRK-style cycle consistency with GNM vertex pixel transfer on top of stage1_teacher_expressive."
+    },
+    {
+      "id": "STEP-029",
+      "date": "2026-12-09",
+      "type": "milestone",
+      "commit": "ce1ddde",
+      "ref": "feat/gnm-encoder-training",
+      "summary": "Completed GPU 1 unattended ablation suite and unified dual-split eval (300 samples each on unseen FEED val and held-out CelebA+FFHQ val) across all 7 models. stage2_from_s1exp_brow_only (resuming stage1_teacher_expressive/best.pt, brow_detail_weight=4.0, cycle_weight=0.0, 8k replay; Ep 9 best val_total=0.08685) emerged as the top overall Stage 2 model quantitatively: unseen FEED val Inner NME 0.0448 (best of all models; Brows 0.0561 [-35.7% vs stage2_selfsup_feed], Eyes 0.0333, Outer Lips 0.0381, Inner Lips 0.0403), Face L1 0.03950, Mouth L1 0.04676, PSNR 27.16 dB, SSIM 0.8634, 3.14 ms/img (beating SMIRK-FLAME on every metric); held-out CelebA+FFHQ val Sil IoU 0.9445, Inner NME 0.0295 (Brows 0.0443), Face L1 0.04980, PSNR 25.23 dB, 3.13 ms/img. Option A cycle runs (stage2_from_s1exp_smirk_cycle and ..._frozen_expr) trained without collapse but slightly trailed stage2_from_s1exp_brow_only quantitatively (FEED PSNR 27.05/26.95 dB, Inner NME 0.0494/0.0516).",
+      "reason": "Record complete 7-model quantitative ablation suite across unseen FEED and CelebA+FFHQ before visual sign-off."
     }
   ],
   "bugs": [
