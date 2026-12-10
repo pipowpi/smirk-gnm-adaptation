@@ -315,10 +315,19 @@
       "id": "STEP-030",
       "date": "2026-12-09",
       "type": "feature",
-      "commit": "pending",
+      "commit": "40fb6ec",
       "ref": "feat/gnm-encoder-training",
       "summary": "Added translation-invariant nose_mouth_scrunch_loss (nose-base-to-upper-lip compression, nostril flare, mouth-corner-to-nose-tip vectors) and frozen Apache-2.0 DINOv2SemanticLoss (timm vit_small_patch14_dinov2.lvd142m, training-time loss only, keeping MobileNetV3 inference architecture unchanged) in src/smirk_gnm/losses.py; added exact 2x3 OpenCV affine jitter (apply_affine_to_sample) plus encoder-input-only forehead/patch occlusion, gamma jitter, and mild blur (apply_input_occlusion_and_blur) in src/smirk_gnm/dataset.py; wired --robust-augment, --scrunch-weight, and --semantic-weight into scripts/train_encoder.py with parallel 2-GPU configs stage1_teacher_robust_aug.json and stage2_from_s1exp_semantic.json and unit tests.",
       "reason": "Attack remaining mid/lower-face scowl softness and forehead-occlusion (bandana/hat) damping without altering SMIRK's 3-backbone MobileNetV3 inference architecture."
+    },
+    {
+      "id": "STEP-031",
+      "date": "2026-12-10",
+      "type": "milestone",
+      "commit": "d04d9b2",
+      "ref": "feat/gnm-encoder-training",
+      "summary": "Completed parallel 2-GPU CV upgrade runs and dual-split evaluation (300 samples each on unseen FEED val and held-out CelebA+FFHQ val) plus visual audit on test_image1/test_image2. GPU 0 stage1_teacher_robust_aug (15 ep, best Ep 15: val_total=0.06953, val_rl1=0.03001, val_lip=0.00017, val_brow=0.00011, val_scr=0.00022 [-75.8%], replay_lm=0.00030) became the first Stage 1 model to beat SMIRK-FLAME on unseen FEED val across Face L1 (0.03981 vs 0.04026), Mouth L1 (0.04774 vs 0.04785), PSNR (27.11 vs 27.06 dB), and SSIM (0.8628 vs 0.8627) while tying FLAME on Inner NME (0.0678, improving every region over stage1_teacher_expressive including Nose 0.0756->0.0726) with 0.9644 Sil IoU and clean clay geometry on test_image2. GPU 1 stage2_from_s1exp_semantic (10 ep, best Ep 10: val_total=0.09004, val_recon=0.04489, val_perc=0.2666, val_sem=0.0521, replay_recon=0.05607) achieved the best Nose NME of all models on both splits (0.0575 FEED vs 0.0602 brow_only / 0.0650 FLAME; 0.0410 CelebA+FFHQ tying FLAME), best CelebA+FFHQ Brows NME (0.0440), recovered +0.62%/+0.70% Sil IoU (0.9397 FEED / 0.9515 CelebA+FFHQ) and cut Render L1 by ~6% (0.05818 / 0.04881) while tying top FEED PSNR/SSIM (27.18 dB / 0.8634) at 3.15 ms/img.",
+      "reason": "Validate robust affine/occlusion augmentation, nose-mouth scrunch supervision, and frozen DINOv2 semantic loss quantitatively and visually under strictly unchanged MobileNetV3 inference architecture."
     }
   ],
   "bugs": [
