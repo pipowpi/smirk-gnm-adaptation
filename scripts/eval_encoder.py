@@ -14,6 +14,7 @@ Evaluates one or more trained ``GNMEncoder`` checkpoints on a fixed held-out spl
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import math
 import sys
@@ -423,6 +424,13 @@ def main() -> None:
         init_cam = ckpt.get('initial_camera', default_camera).to(device)
         encoder = GNMEncoder(gnm, init_cam, restrict_facial_dims=restrict_facial_dims).to(device).eval()
         encoder.load_state_dict(ckpt.get('encoder_state_dict', ckpt), strict=True)
+        has_custom_generator = 'generator_state_dict' in ckpt
+        if has_custom_generator:
+            cand_generator = copy.deepcopy(generator).to(device).eval()
+            cand_generator.load_state_dict(ckpt['generator_state_dict'], strict=True)
+            print(f'Loaded fine-tuned SmirkGenerator weights from {ckpt_resolved}', flush=True)
+        else:
+            cand_generator = generator
 
         accum = {'iou': 0.0, 'render_l1': 0.0, 'render_grad_l1': 0.0, 'dinov2_sim': 0.0}
         cand_samples: Dict[str, List[float]] = {
@@ -458,7 +466,7 @@ def main() -> None:
                     images, landmarks_px, gnm_render, create_face_hull_mask, masking_module,
                     deterministic_seed=args.seed * 10000 + step,
                 )
-                gnm_recon = generator(torch.cat([gnm_render, masked_input], dim=1))
+                gnm_recon = cand_generator(torch.cat([gnm_render, masked_input], dim=1))
 
                 gnm_mask = (gnm_render.abs().sum(dim=1, keepdim=True) > 0).float()
                 ref_render = flame_cache[step]['render'].to(device)
@@ -497,6 +505,7 @@ def main() -> None:
             'checkpoint': str(ckpt_resolved),
             'epoch': ckpt.get('epoch'),
             'stage': ckpt.get('stage'),
+            'has_custom_generator': has_custom_generator,
             'silhouette_iou': accum['iou'] / n_eval,
             'render_l1': accum['render_l1'] / n_eval,
             'render_grad_l1': accum['render_grad_l1'] / n_eval,

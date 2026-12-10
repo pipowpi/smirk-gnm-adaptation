@@ -100,7 +100,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--gnm-model', type=Path, default=defaults['gnm_model'])
     parser.add_argument('--smirk-checkpoint', type=Path, default=defaults['smirk_checkpoint'])
     parser.add_argument('--flame-model', type=Path, default=defaults['flame_model'])
-    parser.add_argument('--resume', type=Path, default=default_resume, help='Path to a GNMEncoder checkpoint (required for selfsup)')
+    parser.add_argument('--resume', type=Path, default=default_resume, help='Path to a GNMEncoder checkpoint (required for selfsup unless --allow-scratch-selfsup)')
+    parser.add_argument('--allow-scratch-selfsup', action='store_true', default=cfg.get('allow_scratch_selfsup', False), help='Allow Stage 2 (--stage selfsup) without --resume for zero-FLAME-ever scratch ablation')
+    parser.add_argument('--unfreeze-generator', action='store_true', default=cfg.get('unfreeze_generator', False), help='Jointly fine-tune SmirkGenerator alongside GNMEncoder (saves generator_state_dict in checkpoint)')
+    parser.add_argument('--generator-lr', type=float, default=cfg.get('generator_lr', 1e-5), help='Learning rate for SmirkGenerator when --unfreeze-generator is enabled')
     parser.add_argument('--epochs', type=int, default=cfg.get('epochs', 15))
     parser.add_argument('--batch-size', type=int, default=cfg.get('batch_size', 16))
     parser.add_argument('--num-workers', type=int, default=cfg.get('num_workers', 4))
@@ -451,8 +454,18 @@ def main() -> None:
     args = parse_args()
     if args.device == 'cuda' and not torch.cuda.is_available():
         raise RuntimeError('CUDA requested, but no GPU is available')
-    if args.stage == 'selfsup' and args.resume is None:
-        raise ValueError('Stage 2 (--stage selfsup) requires --resume pointing to a Stage 1 checkpoint')
+    if args.stage == 'selfsup' and args.resume is None and not args.allow_scratch_selfsup:
+        raise ValueError(
+            'Stage 2 (--stage selfsup) requires --resume pointing to a Stage 1 checkpoint '
+            '(or pass --allow-scratch-selfsup for zero-FLAME scratch ablation)'
+        )
+    if args.stage == 'selfsup' and args.resume is None and args.allow_scratch_selfsup:
+        if args.stage1_anchor_weight > 0.0:
+            print(
+                'Zero-FLAME scratch selfsup enabled without --resume: forcing stage1_anchor_weight=0.0',
+                flush=True,
+            )
+            args.stage1_anchor_weight = 0.0
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
@@ -501,12 +514,24 @@ def main() -> None:
         state_dict = resume_state.get('encoder_state_dict', resume_state)
         encoder.load_state_dict(state_dict, strict=True)
         print(f'Resumed GNMEncoder weights from {args.resume}', flush=True)
+        if 'generator_state_dict' in resume_state:
+            generator.load_state_dict(resume_state['generator_state_dict'], strict=True)
+            print(f'Resumed SmirkGenerator weights from {args.resume}', flush=True)
     else:
         loaded = encoder.load_smirk_backbones(smirk_ckpt)
         print(f'Initialized GNMEncoder backbones from SMIRK checkpoint: {loaded}', flush=True)
 
+    if args.unfreeze_generator:
+        for param in generator.parameters():
+            param.requires_grad_(True)
+        print(f'Unfroze SmirkGenerator for joint fine-tuning (lr={args.generator_lr:g})', flush=True)
+
     anchor_encoder: Optional[torch.nn.Module] = None
-    if args.stage == 'selfsup' and (args.stage1_anchor_weight > 0.0 or (args.cycle_weight > 0.0 and args.cycle_bank is None)):
+    if (
+        args.stage == 'selfsup'
+        and args.resume is not None
+        and (args.stage1_anchor_weight > 0.0 or (args.cycle_weight > 0.0 and args.cycle_bank is None))
+    ):
         anchor_encoder = copy.deepcopy(encoder).to(device).eval()
         for param in anchor_encoder.parameters():
             param.requires_grad_(False)
@@ -588,6 +613,9 @@ def main() -> None:
         'restrict_facial_dims': not args.full_dims,
         'epochs': args.epochs,
         'batch_size': args.batch_size,
+        'allow_scratch_selfsup': args.allow_scratch_selfsup,
+        'unfreeze_generator': args.unfreeze_generator,
+        'generator_lr': args.generator_lr if args.unfreeze_generator else None,
         'head_lr': args.head_lr,
         'backbone_lr': args.backbone_lr,
         'lr_schedule': args.lr_schedule,
@@ -625,6 +653,8 @@ def main() -> None:
         encoder.expression_encoder.encoder.requires_grad_(False)
         encoder.expression_encoder.encoder.eval()
     initial_groups = encoder.parameter_groups(args.head_lr, args.backbone_lr)
+    if args.unfreeze_generator:
+        initial_groups.append({'params': list(generator.parameters()), 'lr': args.generator_lr})
     for group in initial_groups:
         group['base_lr'] = group['lr']
     optimizer = torch.optim.Adam(initial_groups)
@@ -637,6 +667,8 @@ def main() -> None:
         epoch_start = time.perf_counter()
         backbones_unfrozen = epoch > args.freeze_backbone_epochs
         encoder.train()
+        if args.unfreeze_generator:
+            generator.train()
         encoder.set_backbones_trainable(backbones_unfrozen)
         if args.freeze_shape:
             encoder.shape_encoder.requires_grad_(False)
@@ -698,6 +730,8 @@ def main() -> None:
                 raise RuntimeError(f'Nonfinite training loss at epoch {epoch}, step {train_steps}')
             loss.backward()
             torch.nn.utils.clip_grad_norm_(encoder.parameters(), 1.0)
+            if args.unfreeze_generator:
+                torch.nn.utils.clip_grad_norm_(generator.parameters(), 1.0)
             optimizer.step()
             for key, val in batch_metrics.items():
                 train_accum[key] = train_accum.get(key, 0.0) + val
@@ -706,6 +740,8 @@ def main() -> None:
         train_avg = {key: val / max(1, train_steps) for key, val in train_accum.items()}
 
         encoder.eval()
+        if args.unfreeze_generator:
+            generator.eval()
         val_accum: Dict[str, float] = {}
         val_steps = 0
         first_visuals = None
@@ -814,6 +850,8 @@ def main() -> None:
             'val_metrics': val_avg,
             'replay_val_metrics': replay_val_avg,
         }
+        if args.unfreeze_generator:
+            ckpt_payload['generator_state_dict'] = generator.state_dict()
         torch.save(ckpt_payload, output_dir / 'latest.pt')
         if val_avg['total'] < best_val_loss:
             best_val_loss = val_avg['total']
