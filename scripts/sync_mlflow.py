@@ -19,6 +19,76 @@ from typing import Any, Dict, Iterable, List, Optional
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
+LABEL_ALIASES: Dict[str, str] = {
+    'SMIRK-FLAME (baseline)': 'SMIRK-FLAME',
+    'S1-Robust': 'stage1_teacher_robust_aug',
+    'S2-RobustSem': 'stage2_from_s1robust_semantic',
+    'S2-ContactLap': 'stage2_contact_w100_lap150_10ep',
+    'stage2_contact_w100_10ep': 'stage2_contact_w100',
+}
+
+# Verified CLI-override historical runs (reconstructed from docs/engineering_log.json & docs/EXPERIMENT_LOG.md)
+# that inherited a base JSON config and overrode specific hyperparameters on the CLI.
+HISTORICAL_CLI_RUNS: Dict[str, Dict[str, Any]] = {
+    'stage2_selfsup_brow_only': {
+        '_base': 'stage2_selfsup_feed',
+        'brow_detail_weight': 4.0,
+        'cycle_weight': 0.0,
+    },
+    'stage2_from_s1exp_brow_only': {
+        '_base': 'stage2_selfsup_feed',
+        'resume_rel': 'stage1_teacher_expressive/best.pt',
+        'replay_max_samples': 8000,
+        'brow_detail_weight': 4.0,
+        'cycle_weight': 0.0,
+    },
+    'stage2_from_s1exp_smirk_cycle': {
+        '_base': 'stage2_selfsup_smirk_cycle',
+        'resume_rel': 'stage1_teacher_expressive/best.pt',
+    },
+    'stage2_from_s1exp_smirk_cycle_frozen_expr': {
+        '_base': 'stage2_selfsup_smirk_cycle',
+        'resume_rel': 'stage1_teacher_expressive/best.pt',
+        'freeze_expression_backbone': True,
+    },
+    'stage2_zero_flame_scratch': {
+        '_base': 'stage2_from_s1robust_semantic',
+        'resume_rel': None,
+        'allow_scratch_selfsup': True,
+        'stage1_anchor_weight': 0.0,
+        'freeze_shape': False,
+        'epochs': 5,
+    },
+    'stage2_unfrozen_gen': {
+        '_base': 'stage2_from_s1robust_semantic',
+        'unfreeze_generator': True,
+        'generator_lr': 1e-5,
+        'epochs': 5,
+    },
+    'stage2_smooth_prior': {
+        '_base': 'stage2_from_s1robust_semantic',
+        'expr_prior_weight': 5e-3,
+        'epochs': 5,
+    },
+    'stage2_laplacian_w500': {
+        '_base': 'stage2_from_s1robust_semantic',
+        'laplacian_weight': 500.0,
+        'epochs': 5,
+    },
+    'stage2_laplacian_w2000_huber': {
+        '_base': 'stage2_from_s1robust_semantic',
+        'laplacian_weight': 2000.0,
+        'detail_huber_beta': 0.02,
+        'epochs': 5,
+    },
+    'stage2_contact_w100': {
+        '_base': 'stage2_from_s1robust_semantic',
+        'contact_weight': 100.0,
+        'laplacian_weight': 0.0,
+        'epochs': 10,
+    },
+}
+
 
 def resolve_mlflow_home() -> Path:
     """Validate and return the ``MLFLOW_HOME`` directory; raise if unset or invalid."""
@@ -36,14 +106,6 @@ def resolve_mlflow_home() -> Path:
     if not path.is_dir():
         raise NotADirectoryError(f'MLFLOW_HOME must be a directory, got file: {path}')
     return path
-
-LABEL_ALIASES: Dict[str, str] = {
-    'SMIRK-FLAME (baseline)': 'SMIRK-FLAME',
-    'S1-Robust': 'stage1_teacher_robust_aug',
-    'S2-RobustSem': 'stage2_from_s1robust_semantic',
-    'S2-ContactLap': 'stage2_contact_w100_lap150_10ep',
-    'stage2_contact_w100_10ep': 'stage2_contact_w100',
-}
 
 
 def _canonical_name(label: str) -> str:
@@ -74,9 +136,118 @@ def _load_configs(configs_dir: Path) -> Dict[str, Dict[str, Any]]:
     return configs
 
 
+def _dataset_summary_for_rel(rel_path: Optional[str], datasets_meta: Dict[str, Any]) -> str:
+    """Map a processed dataset_rel path to its source/split summary from configs/datasets.json."""
+    if not rel_path:
+        return 'none'
+    ds = datasets_meta.get('datasets', {})
+    if 'feed' in rel_path:
+        info = ds.get('feed', {})
+        return f"FEED ({info.get('split_strategy', 'by_folder')}, 9 subj: 7 train / 2 unseen val)"
+    if 'celeba_ffhq_20k' in rel_path:
+        info = ds.get('celeba_ffhq_20k', {})
+        ids = '+'.join(info.get('dataset_ids', ['celeba', 'ffhq']))
+        return f"CelebA+FFHQ 20k ({ids}, {info.get('split_strategy', 'random')}, val={info.get('val_ratio', 0.1)})"
+    if 'celeba_5k' in rel_path:
+        info = ds.get('celeba_5k', {})
+        return f"CelebA 5k ({info.get('dataset_id', 'flwrlabs/celeba')}, {info.get('split_strategy', 'random')}, val={info.get('val_ratio', 0.1)})"
+    return str(rel_path)
+
+
+def _build_model_and_target_params(
+    run_name: str,
+    cfg: Dict[str, Any],
+    datasets_meta: Dict[str, Any],
+) -> Dict[str, str]:
+    """Build rich model architecture, parameter class, dataset config, and target metadata."""
+    if run_name == 'SMIRK-FLAME':
+        return {
+            'model.architecture': 'SmirkEncoder (3x MobileNetV3-Large) + Frozen SmirkGenerator',
+            'model.3dmm': 'FLAME (5,023 verts, non-commercial license)',
+            'model.active_dims': '300 shape + 50 expr + 3 jaw + 3 pose + 3 cam',
+            'model.zero_flame_at_train': 'False',
+            'model.zero_flame_at_inference': 'False',
+            'dataset.primary': 'Upstream pretrained SMIRK (CVPR 2024)',
+            'dataset.eval_splits': 'feed_v1 val (N=300), celeba_ffhq_20k_v1 val (N=300), dafoe.mp4 (99f)',
+            'target.train_supervision': 'Upstream SMIRK self-supervised + cycle + GAN',
+            'target.eval_table2': 'real RGB input photo (fresh 5-ep UNet, seed=42)',
+            'target.eval_nme': 'MediaPipe 2D landmarks',
+        }
+
+    stage = str(cfg.get('stage', 'unknown'))
+    full_dims = bool(cfg.get('full_dims', False))
+    freeze_shape = bool(cfg.get('freeze_shape', False))
+    freeze_expr_bb = bool(cfg.get('freeze_expression_backbone', False))
+    unfreeze_gen = bool(cfg.get('unfreeze_generator', False))
+
+    trainable: List[str] = []
+    frozen: List[str] = ['GNM (17,821 verts)']
+    if freeze_shape:
+        frozen.append('shape_encoder')
+    else:
+        trainable.append('shape_encoder')
+    if freeze_expr_bb:
+        trainable.append('expression_head')
+        frozen.append('expression_backbone')
+    else:
+        trainable.append('expression_encoder')
+    trainable.append('pose_encoder')
+    if unfreeze_gen:
+        trainable.append('SmirkGenerator')
+    else:
+        frozen.append('SmirkGenerator')
+
+    primary_rel = cfg.get('dataset_rel')
+    replay_rel = cfg.get('replay_dataset_rel')
+    supervision = (
+        'frozen SMIRK-FLAME clay render + FLAME 68 landmarks + frozen-generator RGB'
+        if stage == 'teacher'
+        else 'zero-FLAME real RGB photo (L1/Grad/VGG16/DINOv2) + MediaPipe 2D LM + S1 anchor + 3D contact/Laplacian'
+    )
+    return {
+        'model.architecture': 'GNMEncoder (3x MobileNetV3-Large) + GNMRenderer (hockey_mask) + SmirkGenerator',
+        'model.3dmm': 'Apache-2.0 Google GNM (17,821 verts, hockey_mask 8,870 tris)',
+        'model.active_dims': (
+            '253 id + 383 expr + 6 pose/cam'
+            if full_dims
+            else '170 facial id + 350 regional expr + 6 pose/cam (33 tongue/pupil zeroed)'
+        ),
+        'model.trainable_modules': ', '.join(trainable),
+        'model.frozen_modules': ', '.join(frozen),
+        'model.zero_flame_at_train': str(stage == 'selfsup'),
+        'model.zero_flame_at_inference': 'True',
+        'dataset.primary_rel': str(primary_rel or 'n/a'),
+        'dataset.primary_summary': _dataset_summary_for_rel(primary_rel, datasets_meta),
+        'dataset.replay_rel': str(replay_rel or 'none'),
+        'dataset.replay_summary': _dataset_summary_for_rel(replay_rel, datasets_meta),
+        'dataset.eval_splits': 'feed_v1 val (N=300), celeba_ffhq_20k_v1 val (N=300)',
+        'target.train_supervision': supervision,
+        'target.eval_table2': 'real RGB input photo (fresh 5-ep UNet, seed=42)',
+        'target.eval_nme': 'MediaPipe 2D landmarks',
+        'target.eval_mesh3d': 'Procrustes FLAME parity (mm) + intrinsic canonical 3D contact/Laplacian',
+    }
+
+
 def _collect_historical_runs(repo_root: Path) -> Dict[str, Dict[str, Any]]:
-    """Aggregate hyperparameters, metrics, and figures across repo configs and local eval JSONs."""
+    """Aggregate hyperparameters, dataset configs, model info, metrics, and figures."""
     runs: Dict[str, Dict[str, Any]] = {}
+    datasets_meta_path = repo_root / 'configs' / 'datasets.json'
+    datasets_meta = json.loads(datasets_meta_path.read_text()) if datasets_meta_path.is_file() else {}
+    configs_dir = repo_root / 'configs' / 'experiments'
+    committed_cfgs = _load_configs(configs_dir)
+
+    # Expand CLI-override historical runs on top of their base committed JSON configs.
+    all_cfgs: Dict[str, Dict[str, Any]] = dict(committed_cfgs)
+    for cli_name, overrides in HISTORICAL_CLI_RUNS.items():
+        if cli_name in all_cfgs:
+            continue
+        base_name = overrides.get('_base')
+        merged = dict(committed_cfgs.get(base_name, {}))
+        for k, v in overrides.items():
+            if k != '_base':
+                merged[k] = v
+        merged['run_name'] = cli_name
+        all_cfgs[cli_name] = merged
 
     def _ensure(name: str) -> Dict[str, Any]:
         if name not in runs:
@@ -89,13 +260,25 @@ def _collect_historical_runs(repo_root: Path) -> Dict[str, Dict[str, Any]]:
             }
         return runs[name]
 
-    # 1. Committed experiment configs.
-    for name, cfg in _load_configs(repo_root / 'configs' / 'experiments').items():
+    # 1. Populate all known configs (committed + reconstructed CLI runs) + baseline SMIRK-FLAME.
+    for name, cfg in all_cfgs.items():
         rec = _ensure(name)
         for k, v in cfg.items():
             rec['params'][k] = str(v)
+        rec['params'].update(_build_model_and_target_params(name, cfg, datasets_meta))
         rec['tags']['stage'] = str(cfg.get('stage', 'unknown'))
-        rec['tags']['config_file'] = f'configs/experiments/{name}.json'
+        cfg_file = configs_dir / f'{name}.json'
+        if cfg_file.is_file():
+            rec['tags']['config_file'] = f'configs/experiments/{name}.json'
+            rec['artifacts'].append(cfg_file)
+        else:
+            rec['tags']['config_file'] = f"cli_override_from:{HISTORICAL_CLI_RUNS.get(name, {}).get('_base', 'unknown')}"
+        if datasets_meta_path.is_file():
+            rec['artifacts'].append(datasets_meta_path)
+
+    flame_rec = _ensure('SMIRK-FLAME')
+    flame_rec['params'].update(_build_model_and_target_params('SMIRK-FLAME', {}, datasets_meta))
+    flame_rec['tags']['stage'] = 'baseline'
 
     # 2. Local eval_encoder JSONs (ablation ladder, causal, smooth, laplacian, contact, mesh3d).
     results_root = repo_root / 'docs' / 'results'
@@ -108,6 +291,10 @@ def _collect_historical_runs(repo_root: Path) -> Dict[str, Dict[str, Any]]:
         for row in data.get('results', []):
             name = _canonical_name(str(row.get('label', 'unknown')))
             rec = _ensure(name)
+            if name not in all_cfgs and name != 'SMIRK-FLAME':
+                rec['params'].update(
+                    _build_model_and_target_params(name, {'stage': row.get('stage', 'unknown')}, datasets_meta)
+                )
             if row.get('stage'):
                 rec['tags']['stage'] = str(row['stage'])
             if row.get('epoch') is not None:
@@ -186,7 +373,7 @@ def _collect_historical_runs(repo_root: Path) -> Dict[str, Dict[str, Any]]:
     }
     for name, paths in artifact_map.items():
         if name in runs:
-            runs[name]['artifacts'] = [p for p in paths if p.is_file()]
+            runs[name]['artifacts'].extend([p for p in paths if p.is_file()])
 
     return runs
 
@@ -208,12 +395,15 @@ def _upsert_mlflow_run(
         max_results=1,
     )
     run_id = existing.iloc[0]['run_id'] if len(existing) > 0 else None
+    existing_param_keys = (
+        set(mlflow.get_run(run_id).data.params.keys()) if run_id is not None else set()
+    )
     with mlflow.start_run(run_id=run_id, experiment_id=experiment_id, run_name=run_name) as run:
         mlflow.set_tag('smirk_gnm_run_key', run_name)
         for tk, tv in tags.items():
             mlflow.set_tag(tk, str(tv))
-        if run_id is None:
-            for pk, pv in params.items():
+        for pk, pv in params.items():
+            if pk not in existing_param_keys:
                 mlflow.log_param(pk, str(pv)[:250])
         for mk, mv in metrics.items():
             mlflow.log_metric(mk, float(mv))
@@ -222,9 +412,12 @@ def _upsert_mlflow_run(
                 for mk, mv in smap.items():
                     mlflow.log_metric(mk, float(mv), step=int(step))
         if artifacts:
+            seen: set[Path] = set()
             for ap in artifacts:
-                if ap.is_file():
-                    mlflow.log_artifact(str(ap), artifact_path='figures')
+                if ap.is_file() and ap not in seen:
+                    seen.add(ap)
+                    sub = 'configs' if ap.suffix == '.json' else 'figures'
+                    mlflow.log_artifact(str(ap), artifact_path=sub)
         return run.info.run_id
 
 
@@ -237,7 +430,16 @@ def sync_ledger(mlflow: Any, experiment_id: str, ledger_path: Path) -> int:
             continue
         rec = json.loads(line)
         run_name = str(rec.get('run_name', 'unnamed'))
-        params = {str(k): str(v) for k, v in (rec.get('hyperparameters') or {}).items()}
+        params: Dict[str, str] = {str(k): str(v) for k, v in (rec.get('hyperparameters') or {}).items()}
+        for k, v in (rec.get('parameter_class') or {}).items():
+            params[f'model.{k}'] = str(v)
+        for k, v in (rec.get('dataset') or {}).items():
+            params[f'dataset.{k}'] = str(v)
+        if rec.get('targets'):
+            params['target.train_supervision'] = '; '.join(str(t) for t in rec['targets'])
+        if rec.get('manifest_sha256'):
+            params['dataset.manifest_sha256'] = str(rec['manifest_sha256'])
+
         metrics: Dict[str, float] = {}
         _flatten_numeric('val', rec.get('best_val_metrics') or {}, metrics)
         _flatten_numeric('replay', rec.get('best_replay_metrics') or {}, metrics)
@@ -259,7 +461,13 @@ def sync_ledger(mlflow: Any, experiment_id: str, ledger_path: Path) -> int:
                 step_metrics[s] = {}
                 _flatten_numeric('train', ep.get('train') or {}, step_metrics[s])
                 _flatten_numeric('val', ep.get('val') or {}, step_metrics[s])
-        artifacts = sorted(run_dir.glob('val_epoch_*.png')) if run_dir.is_dir() else []
+        artifacts: List[Path] = []
+        if run_dir.is_dir():
+            artifacts.extend(sorted(run_dir.glob('val_epoch_*.png')))
+            for fname in ('run_manifest.json', 'config.json'):
+                fp = run_dir / fname
+                if fp.is_file():
+                    artifacts.append(fp)
         _upsert_mlflow_run(mlflow, experiment_id, run_name, params, metrics, tags, step_metrics, artifacts)
         count += 1
     return count
