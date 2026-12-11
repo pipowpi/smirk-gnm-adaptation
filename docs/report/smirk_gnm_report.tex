@@ -116,7 +116,7 @@ S2-Contact100 (10 ep) & 0.9420 & 0.0480 & 0.04762 & $+0.154 \pm .069$ & 0.3545 &
 \end{table*}
 
 \subsection{Exact SMIRK (CVPR'24, Table 2) Fresh-UNet Benchmark}
-To eliminate any bias from reusing FLAME's pretrained \texttt{SmirkGenerator}, we follow SMIRK Sec.~4.2 / Table~2 verbatim: freeze each encoder, train a fresh 5-epoch UNet from \texttt{seed=42} on 4k FEED + 4k CelebA+FFHQ crops (cosine LR $10^{-3}\!\to\!10^{-4}$, $\text{L1}+0.15\text{VGG16}$), and evaluate on held-out FEED and CelebA+FFHQ val ($N{=}300$ each; Table~\ref{tab:table2}). All four UNets converged cleanly (ep-5 train loss $0.1196$ for \texttt{S2-Contact100-Lap150} vs.\ $0.1210$ for SMIRK-FLAME). On CelebA+FFHQ, \texttt{S1-Robust} ties SMIRK-FLAME to four decimals on blind AlexNet ($0.6664$ vs.\ $0.6664$, $+0.0000 \pm 0.0023$) and VGG ($+0.0002 \pm 0.0006$), proving GNM's topology carries zero perceptual deficit. Across both splits, \texttt{S2-Contact100-Lap150} significantly beats SMIRK-FLAME on Face L1 ($-0.00115$ FEED, $-0.00157$ CelebA), Mouth L1 ($-0.00253$ FEED, $-0.00133$ CelebA), PSNR ($+0.085$\,dB FEED, $+0.062$\,dB CelebA), and FEED SSIM ($0.7838$ vs.\ $0.7799$, $+0.0040 \pm 0.0008$), while cutting \texttt{S2-RobustSem}'s OOD VGG gap $3\times$ ($+0.0028 \to +0.0009$) and OOD blind AlexNet gap $39\%$ ($+0.0106 \to +0.0065$).
+To eliminate any bias from reusing FLAME's pretrained \texttt{SmirkGenerator} (whose frozen-translator PSNR also exhibits $\sim 0.06$\,dB sensitivity to sparse-mask RNG draws across runs), we follow SMIRK Sec.~4.2 / Table~2 verbatim: freeze each encoder, train a fresh 5-epoch UNet from \texttt{seed=42} on 4k FEED + 4k CelebA+FFHQ crops (cosine LR $10^{-3}\!\to\!10^{-4}$, $\text{L1}+0.15\text{VGG16}$), and evaluate on held-out FEED and CelebA+FFHQ val ($N{=}300$ each; Table~\ref{tab:table2}; only within-protocol paired $\Delta$ vs.\ SMIRK-FLAME is compared to the CVPR paper). All four UNets converged cleanly (ep-5 train loss $0.1196$ for \texttt{S2-Contact100-Lap150} vs.\ $0.1210$ for SMIRK-FLAME). On CelebA+FFHQ, \texttt{S1-Robust} wins or ties SMIRK-FLAME on all 6 metrics (exact $0.6664$ blind AlexNet tie; $+0.0002 \pm 0.0006$ VGG tie; 11/12 wins/ties across both splits), proving zero GNM topology deficit, though it remains FLAME-distilled with $10\times\text{--}36\times$ higher 3D lip/eyelid interpenetration. Zero-FLAME \texttt{S2-Contact100-Lap150} significantly beats SMIRK-FLAME on Face L1 ($-0.00115$ FEED, $-0.00157$ CelebA), Mouth L1 ($-0.00253$ FEED, $-0.00133$ CelebA), PSNR ($+0.085$\,dB FEED, $+0.062$\,dB CelebA), and FEED SSIM ($0.7838$ vs.\ $0.7799$, $+0.0040 \pm 0.0008$), while cutting \texttt{S2-RobustSem}'s OOD VGG gap $3\times$ ($+0.0028 \to +0.0009$, within $0.26\%$ of FLAME) and OOD blind AlexNet gap $39\%$ ($+0.0106 \to +0.0065$). Adding frozen DINOv2 ViT-S/14 semantic loss in Stage~2 (\texttt{S2-Brow} $\to$ \texttt{S2-Semantic}) recovered $+0.6\text{--}0.7\%$ Silhouette IoU and improved Nose NME ($0.0602 \to 0.0575$) while keeping inference 100\% MobileNetV3.
 
 \begin{table}[t]
 \centering
@@ -245,10 +245,17 @@ S2-RobustSem & 0.04553 & 0.05247 & 0.03348 & \textbf{21.86} \\
 
 \begin{figure*}[t]
 \centering
+\includegraphics[width=0.96\linewidth]{../results/cv_upgrade/ablation_progression_clay_boxes.png}
+\caption{\textbf{Stage~1 $\to$ Stage~2 Ablation Progression on Identical Identities.} Eight unseen faces (2 OOD, 3 FEED val, 3 CelebA+FFHQ val) across \texttt{SMIRK-FLAME}, \texttt{Head-Only}, \texttt{S1-5k}, \texttt{S1-20k}, \texttt{S1-Expr}, \texttt{S1-Robust}, \texttt{S2-Brow}, and \texttt{S2-RobustSem}. Cyan boxes highlight brow/upper-face gains; orange boxes highlight lip/lower-face gains.}
+\label{fig:ablation_boxes}
+\end{figure*}
+
+\begin{figure*}[t]
+\centering
 \begin{subfigure}[t]{0.49\linewidth}
     \centering
     \includegraphics[width=\linewidth]{../results/research_exp/contact_stage2_clay_compare.png}
-    \caption{8-face OOD, FEED, and in-the-wild clay comparison across Stage~1 and Stage~2 regularization models.}
+    \caption{8-face OOD, FEED, and in-the-wild clay comparison across Stage~1 and Stage~2 regularization models (continuing Fig.~\ref{fig:ablation_boxes} through \texttt{S2-Contact100-Lap150}).}
 \end{subfigure}\hfill
 \begin{subfigure}[t]{0.49\linewidth}
     \centering
@@ -256,12 +263,12 @@ S2-RobustSem & 0.04553 & 0.05247 & 0.03348 & \textbf{21.86} \\
     \caption{$4\times 4$ Identity (rows) $\times$ Expression (cols) neural transfer with \texttt{S2-Contact100-Lap150} and frozen \texttt{SmirkGenerator}.}
     \label{fig:transfer}
 \end{subfigure}
-\caption{\textbf{Qualitative Clay Reconstruction and Cross-Identity Expression Transfer.}}
+\caption{\textbf{Final Regularization Clay Comparison and Cross-Identity Expression Transfer.}}
 \label{fig:qual}
 \end{figure*}
 
 \section{Limitations and Future Work}
-First, keeping \texttt{SmirkGenerator} frozen preserves strict FLAME-parity evaluation and avoids no-GAN L1 skin blur, but introduces a small ${\sim}1.0\%\text{--}1.5\%$ blind AlexNet gap whenever GNM's rounder \texttt{hockey\_mask} temples deviate from FLAME's silhouette; joint translator fine-tuning with a PatchGAN discriminator is the natural next step. Second, our basis-ceiling fit shows GNM's 350-dim basis can match extreme OOD creases, so replacing MobileNetV3 with a higher-capacity vision encoder (or training on larger expressive video corpora beyond 7 FEED subjects) would further narrow the amortized regression-to-the-mean gap. Finally, adding lightweight temporal smoothing over per-frame crop boxes would eliminate the shared MediaPipe video jitter floor.
+First, while frozen DINOv2 ViT-S/14 improved Silhouette IoU and Nose NME, generic ViT embeddings still under-supervise fine facial micro-expressions; substituting human-face-specific \textbf{Sapiens~2} embeddings is the immediate Phase~2 upgrade. Second, to maintain strict FLAME parity in this proof-of-concept we restricted rendering to \texttt{hockey\_mask} and zeroed GNM's 33 tongue/pupil dimensions; expanding the encoder and renderer to predict \textbf{eyeballs, ears, teeth, and tongue} unlocks GNM's full anatomical space beyond FLAME. Third, like most single-frame predictors, our pose head fixes neck rotation to identity and absorbs head motion into camera pose; jointly disentangling \textbf{neck rotation vs.\ camera pose} (ideally with temporal video tracking) is essential for chest-up human avatars. Finally, joint \texttt{SmirkGenerator} fine-tuning with a PatchGAN discriminator, larger expressive training corpora beyond 7 FEED subjects, and lightweight temporal smoothing over MediaPipe crop boxes will further reduce the remaining OOD perceptual and jitter margins.
 
 \section{Conclusion}
 We demonstrated that FLAME can be replaced by Apache-2.0 Google GNM inside SMIRK under strictly controlled encoder and neural-translator parity with zero FLAME dependency at Stage~2 and inference. Through causal ablations and a 4-way 3D geometric regularization study, we showed that combining Stage~1 teacher manifold alignment, Stage~2 zero-FLAME semantic/geometric self-supervision, and canonical 3D cross-boundary contact + displacement Laplacian regularization yields a real-time ($3.13$\,ms/img) 17,821-vertex face reconstruction model that matches or beats SMIRK-FLAME across expressive and in-the-wild benchmarks.

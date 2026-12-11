@@ -74,8 +74,10 @@ In SMIRK (Sec. 4.2), Retsinas et al. note that raw 3D vertex error is dominated 
 | `S2-Contact100` (10 ep) | `0.9420` | `0.0480` | `0.04762` | `+0.154 ± 0.069` | `0.3545` | `0.9527` | `0.04976` | `-0.053 ± 0.066` (tie) | `0.4133` | `0.9349` |
 | **`S2-Contact100-Lap150`** | `0.9418` | `0.0491` | **`0.04749`** | `+0.123 ± 0.069` | `0.3554` | `0.9533` | **`0.04939`** | **`-0.021 ± 0.069` (tie)** | **`0.4124`** | **`0.9357`** |
 
+*Frozen-translator note & DINOv2 readout:* Table 2.1 verifies drop-in compatibility with SMIRK's pretrained FLAME translator (`~3.1–3.3 ms/img`); across evaluation runs (`eval_laplacian_*.json` vs. `eval_mesh3d_*.json`), random sparse-mask draws shift frozen-translator PSNR by `~0.06 dB` while deterministic geometry (`Sil. IoU`, `Inner NME`, 3D mesh metrics) is bit-for-bit invariant. Adding frozen Apache-2.0 **DINOv2 ViT-S/14** semantic loss in Stage 2 (`S2-Brow → S2-Semantic`) recovered `+0.6–0.7%` Silhouette IoU and improved Nose NME (`0.0602 → 0.0575`) while keeping inference 100% MobileNetV3; because DINOv2 is a general-purpose ViT, replacing it with face-specific **Sapiens 2** is our primary Phase 2 upgrade.
+
 ### 2.2 Exact SMIRK (CVPR 2024, Table 2) Fresh 5-Epoch UNet Protocol
-Training an identical fresh 5-epoch UNet from scratch per frozen encoder (`seed=42`, `4,000` FEED + `4,000` CelebA+FFHQ train, cosine LR `1e-3 → 1e-4`, `L1 + 0.15·VGG16`, evaluated on `N=300` val per split) removes FLAME-generator bias completely. All four UNets converged cleanly and monotonically over 5 epochs (final ep-5 train total loss: `0.1196` for `S2-Contact100-Lap150` vs. `0.1205` `S2-RobustSem`, `0.1208` `S1-Robust`, `0.1210` `SMIRK-FLAME`). On **CelebA+FFHQ val**, `S1-Robust` ties `SMIRK-FLAME` to 4 decimals on blind AlexNet (`0.6664` vs `0.6664`, `+0.0000 ± 0.0023`) and VGG (`+0.0002 ± 0.0006` tie), proving GNM's topology has zero intrinsic perceptual deficit. Across **both** splits, **`S2-Contact100-Lap150`** significantly beats `SMIRK-FLAME` on **Face L1**, **Mouth L1**, and **PSNR** (plus **best SSIM on FEED**, `0.7838` vs `0.7799`, `+0.0040 ± 0.0008`), and outperforms unregularized `S2-RobustSem` on Face L1, Mouth L1, and VGG (cutting the OOD VGG delta `3×` from `+0.0028` to `+0.0009` and OOD blind AlexNet delta `39%` from `+0.0106` to `+0.0065`):
+Training an identical fresh 5-epoch UNet from scratch per frozen encoder (`seed=42`, `4,000` FEED + `4,000` CelebA+FFHQ train, cosine LR `1e-3 → 1e-4`, `L1 + 0.15·VGG16`, evaluated on `N=300` val per split) removes FLAME-generator bias completely (note: absolute L1/VGG values reflect our 8k corpus and crop scaling, so only within-protocol paired $\Delta$ vs. `SMIRK-FLAME` is compared to SMIRK's CVPR paper). All four UNets converged cleanly and monotonically over 5 epochs (final ep-5 train total loss: `0.1196` for `S2-Contact100-Lap150` vs. `0.1205` `S2-RobustSem`, `0.1208` `S1-Robust`, `0.1210` `SMIRK-FLAME`). **`S1-Robust` vs. `S2-Contact100-Lap150`:** On CelebA+FFHQ, `S1-Robust` wins or ties `SMIRK-FLAME` on all 6 metrics (exact `0.6664` vs. `0.6664` blind AlexNet tie, `+0.0002 ± 0.0006` VGG tie; 11/12 wins/ties across both splits), proving zero GNM topology deficit—but it still relies on FLAME during training and exhibits `10×–36×` higher 3D lip/eyelid interpenetration. Zero-FLAME **`S2-Contact100-Lap150`** beats `SMIRK-FLAME` significantly on **Face L1**, **Mouth L1**, and **PSNR** across **both** splits plus **FEED SSIM** (`0.7838` vs `0.7799`, `+0.0040 ± 0.0008`), cuts Inner NME by `28%–31%`, and cuts unregularized `S2-RobustSem`'s OOD VGG gap `3×` (`+0.0028 → +0.0009`, within `0.26%` of FLAME) and OOD blind AlexNet gap `39%` (`+0.0106 → +0.0065`):
 
 **FEED Val ($N{=}300$, Fresh 5-ep UNet):**
 
@@ -140,15 +142,22 @@ Evaluating directly on the 3D vertices across all $N{=}300$ held-out faces confi
 
 ## 3. Qualitative Visual Results
 
-### 3.1 Multi-Domain Clay Comparison (OOD, FEED, and In-the-Wild)
+### 3.1 Full Stage 1 → Stage 2 Ablation Progression on Identical Identities (Highlighted ROIs)
+Same 8 identities (`2 OOD + 3 unseen FEED val + 3 held-out CelebA+FFHQ val`) across `SMIRK-FLAME → Head-Only → S1-5k → S1-20k → S1-Expr → S1-Robust → S2-Brow → S2-RobustSem`, with **cyan boxes** highlighting brow/upper-face gains and **orange boxes** highlighting lip/lower-face gains:
+
+![8-face Stage 1 to Stage 2 ablation progression with brow and lip highlight boxes](results/cv_upgrade/ablation_progression_clay_boxes.png)
+
+### 3.2 Final Stage 2 Regularization Comparison (`S1-Robust → S2-Contact100-Lap150`)
+Continuing from `S2-RobustSem` on the same 8 faces, canonical 3D cross-boundary contact + light Laplacian (`S2-Contact100-Lap150`) eliminates the closed-lip seam roughness while preserving Stage 2's brow furrow and mouth expressivity:
+
 ![8-face clay comparison across S1-Robust, S2-RobustSem, S2-Contact100, and S2-Contact100-Lap150](results/research_exp/contact_stage2_clay_compare.png)
 
-### 3.2 In-the-Wild Video Keyframes (`dafoe.mp4`)
+### 3.3 In-the-Wild Video Keyframes (`dafoe.mp4`)
 Notice **`f=65`** (tense pursed-lip scowl): `S2-ContactLap` preserves Stage 2's deep brow furrow and pursed mouth while visibly smoothing the vertical lip corrugation present in `S2-RobustSem`.
 
 ![dafoe.mp4 keyframe comparison](results/research_exp/dafoe_final_compare_keyframes.png)
 
-### 3.3 `4×4` Identity × Expression Disentanglement (`S2-Contact100-Lap150`)
+### 3.4 `4×4` Identity × Expression Disentanglement (`S2-Contact100-Lap150`)
 Row = Identity source ($\beta$, pose, camera, lighting); Column = Expression donor ($\psi$). Both 3D clay and frozen-`SmirkGenerator` neural renders transfer expressions cleanly without identity leakage.
 
 | 3D Clay Transfer | Photorealistic Neural Transfer |
@@ -157,11 +166,12 @@ Row = Identity source ($\beta$, pose, camera, lighting); Column = Expression don
 
 ---
 
-## 4. Limitations & Future Work
+## 4. Limitations & Future Work (Phase 2 Roadmap)
 
-- **Frozen FLAME-trained translator ceiling:** Keeping `SmirkGenerator` frozen guarantees clean parity evaluation and prevents no-GAN L1 skin blur, at the cost of a `~1.0%–1.5%` blind AlexNet gap where GNM's rounder `hockey_mask` temples differ from FLAME. Fine-tuning `SmirkGenerator` jointly with SMIRK's PatchGAN discriminator is the natural next step.
-- **Amortized encoder capacity:** Single-image fitting (`michael_basis_ceiling.png`) proves GNM's 350-dim basis captures extreme OOD creases; scaling beyond 7 FEED training subjects or upgrading the MobileNetV3 encoder backbone would further reduce amortized regression-to-the-mean.
-- **Per-frame crop jitter:** Lightweight temporal smoothing on MediaPipe face crop boxes would reduce the shared video jitter floor across both FLAME and GNM.
+- **Face-specific self-supervised semantic loss (`Sapiens 2`):** Frozen DINOv2 ViT-S/14 improved Silhouette IoU (`+0.6–0.7%`) and Nose NME, but DINOv2 is trained on general images rather than human faces. Replacing DINOv2 with **Sapiens 2** (face-centric self-supervised embeddings) is the immediate Phase 2 upgrade for capturing subtle OOD micro-expressions (e.g., nasolabial disgust creases).
+- **Full GNM parameter space (eyeballs, ears, teeth, tongue):** To preserve strict FLAME parity in this proof-of-concept, we restricted rendering to `hockey_mask` and zeroed GNM's 33 tongue/pupil dims. Expanding the encoder and renderer to predict **eyeballs, ears, teeth, and tongue** unlocks capabilities beyond FLAME.
+- **Neck-rotation vs. camera-pose disentanglement:** Like most single-frame 3DMM predictors, our pose head fixes neck rotation to identity and absorbs head motion into camera pose (causing shoulders to move rigidly with the head). Jointly predicting separate **neck rotation** and **camera pose** degrees of freedom—ideally with temporal video tracking—is essential for chest-up human avatars.
+- **Translator & encoder scaling:** Fine-tuning `SmirkGenerator` jointly with SMIRK's PatchGAN discriminator, scaling expressive training data beyond 7 FEED subjects, and adding lightweight temporal smoothing over MediaPipe face crop boxes will further close the remaining OOD perceptual and jitter margins.
 
 ---
 
