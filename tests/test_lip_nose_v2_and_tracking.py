@@ -111,6 +111,25 @@ class TestExperimentTracking(unittest.TestCase):
             else:
                 os.environ['MLFLOW_HOME'] = prev
 
+    def test_mlflow_native_description_and_dataset_specs(self) -> None:
+        import sync_mlflow as sm
+
+        runs = sm._collect_historical_runs(REPO_ROOT)
+        hero = runs['stage2_contact_w100_lap150_10ep']
+        desc = sm._build_run_description('stage2_contact_w100_lap150_10ep', hero['params'], hero['tags'])
+        self.assertIn('Apache-2.0 Google GNM', desc)
+        self.assertIn('contact_weight=100.0', desc)
+        self.assertIn('$OUTPUT_ROOT/stage2_contact_w100_lap150_10ep/best.pt', desc)
+        self.assertNotIn('/nfs/', desc)
+
+        specs = sm._build_dataset_specs('stage2_contact_w100_lap150_10ep', hero['params'], hero['metrics'])
+        contexts = {(s['name'], s['context']) for s in specs}
+        self.assertIn(('feed_v1', 'training'), contexts)
+        self.assertIn(('celeba_ffhq_20k_v1', 'replay'), contexts)
+        self.assertIn(('feed_v1_val_300', 'evaluation'), contexts)
+        self.assertIn(('celeba_ffhq_20k_v1_val_300', 'evaluation'), contexts)
+        self.assertIn(('dafoe_mp4_99f', 'evaluation'), contexts)
+
 
 @unittest.skipUnless(HAS_TORCH, 'torch not installed in stdlib test environment')
 class TestLipNoseV2Helpers(unittest.TestCase):

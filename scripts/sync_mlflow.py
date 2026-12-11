@@ -12,10 +12,11 @@ Usage (on laptop or server):
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -378,6 +379,207 @@ def _collect_historical_runs(repo_root: Path) -> Dict[str, Dict[str, Any]]:
     return runs
 
 
+def _short_digest(text: str) -> str:
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()[:8]
+
+
+def _build_run_description(run_name: str, params: Dict[str, str], tags: Dict[str, str]) -> str:
+    """Build concise Markdown shown in MLflow's native Description panel (mlflow.note.content)."""
+    stage = tags.get('stage') or params.get('stage', 'unknown')
+    lines = [
+        f"**Run**: `{run_name}` (`stage={stage}`)",
+        f"- **Architecture**: {params.get('model.architecture', 'n/a')}",
+        f"- **3DMM**: {params.get('model.3dmm', 'n/a')}",
+        f"- **Active dims**: {params.get('model.active_dims', 'n/a')}",
+    ]
+    if params.get('model.trainable_modules'):
+        lines.append(
+            f"- **Trainable / Frozen**: `{params['model.trainable_modules']}` / "
+            f"`{params.get('model.frozen_modules', 'n/a')}`"
+        )
+    primary = params.get('dataset.primary_summary') or params.get('dataset.primary', 'n/a')
+    replay = params.get('dataset.replay_summary')
+    ds_line = f"- **Datasets**: primary = {primary}"
+    if replay and replay != 'none':
+        ds_line += f"; replay = {replay}"
+    lines.append(ds_line)
+    if params.get('target.train_supervision'):
+        lines.append(f"- **Supervision**: {params['target.train_supervision']}")
+    weight_keys = (
+        'contact_weight', 'laplacian_weight', 'selfsup_lip_weight', 'scrunch_weight',
+        'brow_detail_weight', 'selfsup_lm_weight', 'roi_perceptual_weight', 'roi_semantic_weight',
+        'perceptual_weight', 'semantic_weight', 'stage1_anchor_weight', 'cycle_weight',
+    )
+    active_weights = [f'{k}={params[k]}' for k in weight_keys if k in params]
+    if active_weights:
+        lines.append(f"- **Loss weights**: {', '.join(active_weights)}")
+    ckpt = (
+        'upstream SMIRK pretrained (CVPR 2024)'
+        if run_name == 'SMIRK-FLAME'
+        else f'$OUTPUT_ROOT/{run_name}/best.pt'
+    )
+    lines.append(f"- **Checkpoint (external)**: `{ckpt}`")
+    return '\n'.join(lines)
+
+
+def _dataset_source_spec(rel_path: str) -> Tuple[str, str]:
+    """Return canonical (dataset_name, portable_source_ref) with zero private paths."""
+    low = rel_path.lower()
+    if 'feed' in low:
+        return ('feed_v1', 'configs/datasets.json#feed')
+    if 'celeba_ffhq_20k' in low:
+        return ('celeba_ffhq_20k_v1', 'configs/datasets.json#celeba_ffhq_20k')
+    if 'celeba_5k' in low:
+        return ('celeba_5k_v1', 'configs/datasets.json#celeba_5k')
+    clean = Path(rel_path).name or rel_path
+    return (clean, f'configs/datasets.json#{clean}')
+
+
+def _build_dataset_specs(
+    run_name: str,
+    params: Dict[str, str],
+    metrics: Dict[str, float],
+) -> List[Dict[str, str]]:
+    """Build metadata-only dataset specs for MLflow's native Datasets panel."""
+    specs: List[Dict[str, str]] = []
+    manifest_hash = params.get('dataset.manifest_sha256', '')[:8]
+
+    if run_name == 'SMIRK-FLAME':
+        specs.append({
+            'name': 'smirk_upstream_cvpr2024',
+            'source_ref': 'configs/datasets.json#smirk_upstream',
+            'digest': _short_digest('smirk_upstream_cvpr2024'),
+            'context': 'training',
+        })
+    else:
+        primary_rel = params.get('dataset.primary_rel') or params.get('dataset_rel') or params.get('dataset.primary')
+        if primary_rel and primary_rel not in {'n/a', 'none'}:
+            ds_name, ds_ref = _dataset_source_spec(primary_rel)
+            summary = params.get('dataset.primary_summary', primary_rel)
+            specs.append({
+                'name': ds_name,
+                'source_ref': ds_ref,
+                'digest': manifest_hash or _short_digest(f'{ds_name}|{summary}'),
+                'context': 'training',
+            })
+        replay_rel = params.get('dataset.replay_rel') or params.get('replay_dataset_rel') or params.get('dataset.replay')
+        if replay_rel and replay_rel not in {'n/a', 'none', 'None'}:
+            ds_name, ds_ref = _dataset_source_spec(replay_rel)
+            summary = params.get('dataset.replay_summary', replay_rel)
+            specs.append({
+                'name': ds_name,
+                'source_ref': ds_ref,
+                'digest': _short_digest(f'{ds_name}|{summary}|max={params.get("replay_max_samples", "all")}'),
+                'context': 'replay',
+            })
+
+    if any(k.startswith(('feed.', 'table2.feed.')) for k in metrics):
+        specs.append({
+            'name': 'feed_v1_val_300',
+            'source_ref': 'configs/datasets.json#feed_val_300',
+            'digest': _short_digest('feed_v1_val_300'),
+            'context': 'evaluation',
+        })
+    if any(k.startswith(('celeba.', 'table2.celeba.')) for k in metrics):
+        specs.append({
+            'name': 'celeba_ffhq_20k_v1_val_300',
+            'source_ref': 'configs/datasets.json#celeba_ffhq_20k_val_300',
+            'digest': _short_digest('celeba_ffhq_20k_v1_val_300'),
+            'context': 'evaluation',
+        })
+    if any(k.startswith('dafoe.') for k in metrics):
+        specs.append({
+            'name': 'dafoe_mp4_99f',
+            'source_ref': 'samples/dafoe.mp4',
+            'digest': _short_digest('dafoe_mp4_99f'),
+            'context': 'evaluation',
+        })
+    return specs
+
+
+def _log_native_datasets(
+    mlflow: Any,
+    existing_inputs: Iterable[Any],
+    specs: List[Dict[str, str]],
+) -> None:
+    """Log metadata-only MetaDataset entries to MLflow's native Datasets widget (idempotent)."""
+    if not specs or not hasattr(mlflow, 'log_input'):
+        return
+    try:
+        from mlflow.data.http_dataset_source import HTTPDatasetSource
+        from mlflow.data.meta_dataset import MetaDataset
+    except ImportError:
+        return
+
+    logged_keys = set()
+    for di in existing_inputs:
+        ds_name = getattr(getattr(di, 'dataset', None), 'name', None)
+        ctx = None
+        for tag in getattr(di, 'tags', []) or []:
+            if getattr(tag, 'key', '') == 'mlflow.data.context':
+                ctx = getattr(tag, 'value', None)
+        if ds_name:
+            logged_keys.add((ds_name, ctx))
+
+    for spec in specs:
+        key = (spec['name'], spec['context'])
+        if key in logged_keys:
+            continue
+        source = HTTPDatasetSource(url=spec['source_ref'])
+        ds = MetaDataset(source=source, name=spec['name'], digest=spec['digest'])
+        mlflow.log_input(ds, context=spec['context'])
+        logged_keys.add(key)
+
+
+def _ensure_external_logged_model(
+    mlflow: Any,
+    experiment_id: str,
+    run_id: str,
+    run_name: str,
+    params: Dict[str, str],
+    tags: Dict[str, str],
+) -> None:
+    """Create a lightweight MLflow 3 External LoggedModel linked to the run (idempotent)."""
+    if not hasattr(mlflow, 'create_external_model'):
+        return
+    try:
+        if hasattr(mlflow, 'search_logged_models'):
+            found = mlflow.search_logged_models(
+                experiment_ids=[experiment_id],
+                filter_string=f"name = '{run_name}'",
+                max_results=1,
+            )
+            if len(found) > 0:
+                return
+        model_params = {
+            k: str(v)[:250]
+            for k, v in params.items()
+            if k.startswith('model.') or k in {
+                'stage', 'epochs', 'resume_rel', 'contact_weight', 'laplacian_weight',
+                'zero_hint_midface', 'roi_perceptual_weight', 'roi_semantic_weight',
+            }
+        }
+        model_tags = {
+            'smirk_gnm_run_key': run_name,
+            'stage': str(tags.get('stage', 'unknown')),
+            'checkpoint_location': (
+                'upstream:smirk_cvpr2024'
+                if run_name == 'SMIRK-FLAME'
+                else f'$OUTPUT_ROOT/{run_name}/best.pt'
+            ),
+        }
+        mlflow.create_external_model(
+            name=run_name,
+            source_run_id=run_id,
+            model_type='SMIRK-FLAME' if run_name == 'SMIRK-FLAME' else 'GNMEncoder',
+            params=model_params,
+            tags=model_tags,
+            experiment_id=experiment_id,
+        )
+    except Exception:
+        return
+
+
 def _upsert_mlflow_run(
     mlflow: Any,
     experiment_id: str,
@@ -395,11 +597,19 @@ def _upsert_mlflow_run(
         max_results=1,
     )
     run_id = existing.iloc[0]['run_id'] if len(existing) > 0 else None
-    existing_param_keys = (
-        set(mlflow.get_run(run_id).data.params.keys()) if run_id is not None else set()
+    existing_run = mlflow.get_run(run_id) if run_id is not None else None
+    existing_param_keys = set(existing_run.data.params.keys()) if existing_run is not None else set()
+    existing_inputs = (
+        getattr(getattr(existing_run, 'inputs', None), 'dataset_inputs', None) or []
+        if existing_run is not None
+        else []
     )
+    dataset_specs = _build_dataset_specs(run_name, params, metrics)
+    description = _build_run_description(run_name, params, tags)
+
     with mlflow.start_run(run_id=run_id, experiment_id=experiment_id, run_name=run_name) as run:
         mlflow.set_tag('smirk_gnm_run_key', run_name)
+        mlflow.set_tag('mlflow.note.content', description)
         for tk, tv in tags.items():
             mlflow.set_tag(tk, str(tv))
         for pk, pv in params.items():
@@ -411,6 +621,7 @@ def _upsert_mlflow_run(
             for step, smap in sorted(step_metrics.items()):
                 for mk, mv in smap.items():
                     mlflow.log_metric(mk, float(mv), step=int(step))
+        _log_native_datasets(mlflow, existing_inputs, dataset_specs)
         if artifacts:
             seen: set[Path] = set()
             for ap in artifacts:
@@ -418,6 +629,7 @@ def _upsert_mlflow_run(
                     seen.add(ap)
                     sub = 'configs' if ap.suffix == '.json' else 'figures'
                     mlflow.log_artifact(str(ap), artifact_path=sub)
+        _ensure_external_logged_model(mlflow, experiment_id, run.info.run_id, run_name, params, tags)
         return run.info.run_id
 
 
