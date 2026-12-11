@@ -122,7 +122,12 @@ class TestExperimentTracking(unittest.TestCase):
         self.assertIn('$OUTPUT_ROOT/stage2_contact_w100_lap150_10ep/best.pt', desc)
         self.assertNotIn('/nfs/', desc)
 
-        specs = sm._build_dataset_specs('stage2_contact_w100_lap150_10ep', hero['params'], hero['metrics'])
+        sample_metrics = {
+            'feed.psnr_db': 27.19,
+            'celeba.psnr_db': 25.25,
+            'dafoe.render_temporal_l1': 0.01,
+        }
+        specs = sm._build_dataset_specs('stage2_contact_w100_lap150_10ep', hero['params'], sample_metrics)
         contexts = {(s['name'], s['context']) for s in specs}
         self.assertIn(('feed_v1', 'training'), contexts)
         self.assertIn(('celeba_ffhq_20k_v1', 'replay'), contexts)
