@@ -99,6 +99,9 @@ EXTERNAL_ARTIFACT_RULES: Dict[str, List[str]] = {
         'stage2_gnm_gen_adapted_10ep',
         'stage2_contact_w100_lap150_10ep',
     ],
+    'fig1_pareto_2d_vs_3d.png': ['stage2_contact_w100_lap150_10ep'],
+    'fig2_region_nme_and_paired_ci.png': ['stage2_contact_w100_lap150_10ep', 'SMIRK-FLAME'],
+    'fig3_latency_and_shape_invariance.png': ['stage2_contact_w100_lap150_10ep', 'SMIRK-FLAME'],
 }
 
 IMAGE_EXTENSIONS = {'.png', '.jpg', '.jpeg'}

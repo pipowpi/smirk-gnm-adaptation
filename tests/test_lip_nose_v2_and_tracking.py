@@ -178,6 +178,28 @@ class TestExperimentTracking(unittest.TestCase):
             self.assertAlmostEqual(eval_runs['stage2_dyn_gradbal_10ep']['metrics']['feed.psnr_db'], 27.09)
             self.assertIn(eval_path, eval_runs['stage2_dyn_gradbal_10ep']['artifacts'])
 
+    def test_plot_report_figures_loads_committed_feed_jsons(self) -> None:
+        import plot_report_figures as prf
+
+        records = prf.load_feed_eval_records(REPO_ROOT)
+        for key in (
+            'SMIRK-FLAME (baseline)',
+            'stage1_teacher_robust_aug',
+            'stage2_from_s1robust_semantic',
+            'stage2_laplacian_w500',
+            'stage2_contact_w100_10ep',
+            'stage2_contact_w100_lap150_10ep',
+        ):
+            self.assertIn(key, records)
+        hero = records['stage2_contact_w100_lap150_10ep']
+        self.assertIn('mesh_3d', hero)
+        self.assertIn('region_nme_mp', hero)
+        self.assertIn('paired_delta_vs_flame', hero)
+
+        vl = prf.load_vision_lead_metrics(None)
+        self.assertAlmostEqual(vl['latency_ms']['batch_1']['SMIRK-GNM']['total'], 31.64)
+        self.assertIn('ID_10 (N=138)', vl['shape_invariance'])
+
 
 @unittest.skipUnless(HAS_TORCH, 'torch not installed in stdlib test environment')
 class TestLipNoseV2Helpers(unittest.TestCase):
