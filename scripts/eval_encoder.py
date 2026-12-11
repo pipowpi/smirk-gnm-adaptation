@@ -32,11 +32,17 @@ sys.path.insert(0, str(REPO_ROOT / 'src'))
 
 from smirk_gnm.dataset import FaceCropDataset, build_gnm_masked_input, pixels_to_ndc
 from smirk_gnm.env import git_metadata, resolve_project_paths
+from smirk_gnm.geometry import similarity
 from smirk_gnm.losses import (
     DINOv2SemanticLoss,
+    EYE_LIP_LOWER_IDS,
+    EYE_LIP_UPPER_IDS,
     build_mouth_roi_mask_batch,
+    build_uniform_laplacian_edges,
+    contact_geometry_loss,
     masked_gradient_l1_loss,
     masked_l1_loss,
+    mesh_laplacian_delta_loss,
 )
 from smirk_gnm.runtime import (
     bootstrap_external_repos,
@@ -280,6 +286,88 @@ def format_region_nme_table(rows: List[Dict[str, Any]]) -> str:
     return '\n'.join(lines)
 
 
+@torch.no_grad()
+def compute_canonical_contact_stats(
+    expr_lm3d: torch.Tensor,
+    neutral_lm3d: torch.Tensor,
+    scale: float,
+    z_gate_tau: float = 0.03,
+) -> Dict[str, float]:
+    """Compute ground-truth-free canonical 3D eyelid/lip contact loss, closed lip |dZ|/s, and penetration."""
+    dy = (expr_lm3d[:, EYE_LIP_UPPER_IDS, 1] - expr_lm3d[:, EYE_LIP_LOWER_IDS, 1]) / float(scale)
+    dz = (expr_lm3d[:, EYE_LIP_UPPER_IDS, 2] - expr_lm3d[:, EYE_LIP_LOWER_IDS, 2]) / float(scale)
+    dz_neut = (neutral_lm3d[:, EYE_LIP_UPPER_IDS, 2] - neutral_lm3d[:, EYE_LIP_LOWER_IDS, 2]) / float(scale)
+    pen = F.relu(-dy)
+    close_gate = torch.exp(-F.relu(dy) / float(z_gate_tau))
+    # Inner-lip pairs are indices 4..6 inside EYE_LIP_{UPPER,LOWER}_IDS (61-67, 62-66, 63-65).
+    lip_z_shear = (close_gate[:, 4:] * (dz[:, 4:] - dz_neut[:, 4:]).abs()).mean()
+    contact = contact_geometry_loss(expr_lm3d, neutral_lm3d, scale=scale, z_gate_tau=z_gate_tau)
+    return {
+        'contact_loss_e6': float(contact.item()) * 1e6,
+        'lip_z_shear_e3': float(lip_z_shear.item()) * 1e3,
+        'penetration_e3': float(pen.mean().item()) * 1e3,
+    }
+
+
+@torch.no_grad()
+def compute_procrustes_3d_parity_mm(
+    gnm_face_verts: torch.Tensor,
+    gnm_lm3d: torch.Tensor,
+    flame_verts: torch.Tensor,
+    flame_lm3d: torch.Tensor,
+) -> Dict[str, float]:
+    """Compute Procrustes-aligned GNM front-face -> FLAME 3D surface and inner-landmark parity (mm)."""
+    bsz = gnm_face_verts.shape[0]
+    mean_dists: List[float] = []
+    p95_dists: List[float] = []
+    lm_dists: List[float] = []
+    for idx in range(bsz):
+        src_lm = gnm_lm3d[idx, 17:68].detach().cpu().numpy()
+        tgt_lm = flame_lm3d[idx, 17:68].detach().cpu().numpy()
+        scale, rot_np, trans_np = similarity(src_lm, tgt_lm, scaling=True)
+        rot = torch.as_tensor(rot_np, dtype=gnm_face_verts.dtype, device=gnm_face_verts.device)
+        trans = torch.as_tensor(trans_np, dtype=gnm_face_verts.dtype, device=gnm_face_verts.device)
+
+        aligned_verts = float(scale) * (gnm_face_verts[idx] @ rot.T) + trans
+        aligned_lm = float(scale) * (gnm_lm3d[idx, 17:68] @ rot.T) + trans
+
+        # One-way GNM front-face -> FLAME nearest-vertex distance in mm (FLAME units are meters).
+        d_mat = torch.cdist(aligned_verts, flame_verts[idx])
+        min_d_mm = d_mat.amin(dim=-1) * 1000.0
+        mean_dists.append(float(min_d_mm.mean().item()))
+        p95_dists.append(float(torch.quantile(min_d_mm, 0.95).item()))
+        lm_err_mm = (aligned_lm - flame_lm3d[idx, 17:68]).norm(dim=-1).mean().item() * 1000.0
+        lm_dists.append(float(lm_err_mm))
+    return {
+        'mesh_to_flame_mean_mm': sum(mean_dists) / max(1, bsz),
+        'mesh_to_flame_p95_mm': sum(p95_dists) / max(1, bsz),
+        'lm3d_to_flame_mm': sum(lm_dists) / max(1, bsz),
+    }
+
+
+def format_mesh_3d_table(rows: List[Dict[str, Any]]) -> str:
+    """Render 3D mesh parity vs. FLAME (mm) and intrinsic ground-truth-free 3D mesh quality."""
+    header = (
+        '| Model | Mesh→FLAME Mean (mm) | Mesh→FLAME P95 (mm) | 3D Inner LM vs FLAME (mm) | '
+        'Contact Loss (×1e-6) | Closed Lip |ΔZ|/s (×1e-3) | Pen. (×1e-3) | Mesh Lap. (×1e-6) |'
+    )
+    sep = '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |'
+    lines = [header, sep]
+    for row in rows:
+        m3d = row.get('mesh_3d') or {}
+        m_mean = f"{m3d['mesh_to_flame_mean_mm']:.2f}" if m3d.get('mesh_to_flame_mean_mm') is not None else '0.00 (ref)'
+        m_p95 = f"{m3d['mesh_to_flame_p95_mm']:.2f}" if m3d.get('mesh_to_flame_p95_mm') is not None else '0.00 (ref)'
+        lm_mm = f"{m3d['lm3d_to_flame_mm']:.2f}" if m3d.get('lm3d_to_flame_mm') is not None else '0.00 (ref)'
+        cnt = f"{m3d['contact_loss_e6']:.2f}" if m3d.get('contact_loss_e6') is not None else 'n/a'
+        z_sh = f"{m3d['lip_z_shear_e3']:.2f}" if m3d.get('lip_z_shear_e3') is not None else 'n/a'
+        pen = f"{m3d['penetration_e3']:.2f}" if m3d.get('penetration_e3') is not None else 'n/a'
+        lap = f"{m3d['mesh_laplacian_e6']:.2f}" if m3d.get('mesh_laplacian_e6') is not None else 'n/a'
+        lines.append(
+            f"| {row['label']} | {m_mean} | {m_p95} | {lm_mm} | {cnt} | {z_sh} | {pen} | {lap} |"
+        )
+    return '\n'.join(lines)
+
+
 def main() -> None:
     """Run deterministic quantitative evaluation comparing GNMEncoder checkpoints to SMIRK-FLAME."""
     args = parse_args()
@@ -326,6 +414,11 @@ def main() -> None:
     preload_gnm_landmarks_on_device(gnm, landmark_type, device)
     gnm_renderer = GNMRenderer(gnm).to(device).eval()
     default_camera = compute_neutral_camera(gnm, gnm_renderer.vertex_ids)
+    neutral_face = gnm.template_vertex_positions.detach()[gnm_renderer.vertex_ids]
+    face_scale = float((neutral_face.amax(dim=0) - neutral_face.amin(dim=0))[:2].max().item())
+    lap_src, lap_dst, lap_inv_deg = build_uniform_laplacian_edges(
+        gnm_renderer.faces, num_vertices=int(gnm_renderer.vertex_ids.numel())
+    )
     semantic_loss_fn = None if args.no_dinov2 else DINOv2SemanticLoss().to(device).eval()
     alexnet_metric_fn = None if args.no_alexnet else AlexNetPerceptualMetric().to(device).eval()
 
@@ -397,6 +490,8 @@ def main() -> None:
             flame_cache.append({
                 'render': flame_render.cpu(),
                 'mask': flame_mask.cpu(),
+                'vertices': flame_out['vertices'].cpu(),
+                'landmarks_3d': flame_out['landmarks_fan_3d'].cpu(),
             })
 
     n_eval = len(eval_dataset)
@@ -414,6 +509,15 @@ def main() -> None:
         'ssim': sum(flame_samples['ssim']) / n_eval,
         'alexnet_dist': (sum(flame_samples['alexnet_dist']) / n_eval) if alexnet_metric_fn is not None else None,
         'dinov2_sim': (flame_dinov2_sum / n_eval) if semantic_loss_fn is not None else None,
+        'mesh_3d': {
+            'mesh_to_flame_mean_mm': None,
+            'mesh_to_flame_p95_mm': None,
+            'lm3d_to_flame_mm': None,
+            'contact_loss_e6': None,
+            'lip_z_shear_e3': None,
+            'penetration_e3': None,
+            'mesh_laplacian_e6': None,
+        },
         'gpu_latency_ms': (flame_gpu_time / max(1, total_timed)) * 1000.0,
     }]
 
@@ -432,7 +536,19 @@ def main() -> None:
         else:
             cand_generator = generator
 
-        accum = {'iou': 0.0, 'render_l1': 0.0, 'render_grad_l1': 0.0, 'dinov2_sim': 0.0}
+        accum = {
+            'iou': 0.0,
+            'render_l1': 0.0,
+            'render_grad_l1': 0.0,
+            'dinov2_sim': 0.0,
+            'mesh_to_flame_mean_mm': 0.0,
+            'mesh_to_flame_p95_mm': 0.0,
+            'lm3d_to_flame_mm': 0.0,
+            'contact_loss_e6': 0.0,
+            'lip_z_shear_e3': 0.0,
+            'penetration_e3': 0.0,
+            'mesh_laplacian_e6': 0.0,
+        }
         cand_samples: Dict[str, List[float]] = {
             'recon_face_l1': [], 'recon_mouth_l1': [], 'psnr_db': [], 'ssim': [], 'alexnet_dist': [],
         }
@@ -490,6 +606,40 @@ def main() -> None:
                 if semantic_loss_fn is not None:
                     accum['dinov2_sim'] += (1.0 - float(semantic_loss_fn(gnm_recon, images, gnm_mask).item())) * bsz
 
+                # 3D mesh parity vs. FLAME (Procrustes-aligned mm) + intrinsic canonical 3D quality.
+                ref_verts = flame_cache[step]['vertices'].to(device)
+                ref_lm3d = flame_cache[step]['landmarks_3d'].to(device)
+                parity_3d = compute_procrustes_3d_parity_mm(
+                    verts[:, gnm_renderer.vertex_ids], lm_3d, ref_verts, ref_lm3d
+                )
+                for k, v in parity_3d.items():
+                    accum[k] += v * bsz
+
+                zero_rot = torch.zeros_like(params['rotations'])
+                zero_trans = torch.zeros_like(params['translation'])
+                verts_expr_canon, lm_expr_canon = gnm.vertices_and_landmarks(
+                    landmark_type,
+                    identity=params['identity'],
+                    expression=params['expression'],
+                    rotations=zero_rot,
+                    translation=zero_trans,
+                )
+                verts_neut_canon, lm_neut_canon = gnm.vertices_and_landmarks(
+                    landmark_type,
+                    identity=params['identity'],
+                    expression=torch.zeros_like(params['expression']),
+                    rotations=zero_rot,
+                    translation=zero_trans,
+                )
+                c_stats = compute_canonical_contact_stats(lm_expr_canon, lm_neut_canon, scale=face_scale)
+                for k, v in c_stats.items():
+                    accum[k] += v * bsz
+                delta_v = (verts_expr_canon - verts_neut_canon)[:, gnm_renderer.vertex_ids]
+                lap_val = float(
+                    mesh_laplacian_delta_loss(delta_v, lap_src, lap_dst, lap_inv_deg, scale=face_scale).item()
+                ) * 1e6
+                accum['mesh_laplacian_e6'] += lap_val * bsz
+
         paired_deltas: Dict[str, Any] = {
             metric_key: summarize_paired_deltas(cand_samples[metric_key], flame_samples[metric_key])
             for metric_key in ('psnr_db', 'ssim', 'recon_face_l1', 'recon_mouth_l1')
@@ -517,6 +667,15 @@ def main() -> None:
             'ssim': sum(cand_samples['ssim']) / n_eval,
             'alexnet_dist': (sum(cand_samples['alexnet_dist']) / n_eval) if alexnet_metric_fn is not None else None,
             'dinov2_sim': (accum['dinov2_sim'] / n_eval) if semantic_loss_fn is not None else None,
+            'mesh_3d': {
+                'mesh_to_flame_mean_mm': accum['mesh_to_flame_mean_mm'] / n_eval,
+                'mesh_to_flame_p95_mm': accum['mesh_to_flame_p95_mm'] / n_eval,
+                'lm3d_to_flame_mm': accum['lm3d_to_flame_mm'] / n_eval,
+                'contact_loss_e6': accum['contact_loss_e6'] / n_eval,
+                'lip_z_shear_e3': accum['lip_z_shear_e3'] / n_eval,
+                'penetration_e3': accum['penetration_e3'] / n_eval,
+                'mesh_laplacian_e6': accum['mesh_laplacian_e6'] / n_eval,
+            },
             'paired_delta_vs_flame': paired_deltas,
             'gpu_latency_ms': (gnm_gpu_time / max(1, timed_imgs)) * 1000.0,
         })
@@ -525,6 +684,8 @@ def main() -> None:
     print('* Note: Inner NME (MediaPipe) and DINOv2 Sim are optimized during Stage 2 training; AlexNet Dist is blind.\n', flush=True)
     print(f'Paired Δ vs. SMIRK-FLAME (mean ± 95% CI, N={n_eval}):\n' + format_paired_delta_table(results) + '\n', flush=True)
     print('Per-Region MediaPipe NME Breakdown:\n' + format_region_nme_table(results) + '\n', flush=True)
+    print('3D Mesh Parity vs. FLAME (mm) & Intrinsic Canonical 3D Quality:\n' + format_mesh_3d_table(results) + '\n', flush=True)
+    print('* Note: Mesh→FLAME (mm) measures 3D geometric parity to the FLAME baseline (not GT 3D scans); Contact/Lip |ΔZ|/Pen./Lap. are ground-truth-free intrinsic 3D mesh quality metrics.\n', flush=True)
 
     if args.out_json is not None:
         args.out_json.parent.mkdir(parents=True, exist_ok=True)

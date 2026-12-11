@@ -87,6 +87,49 @@ class SmirkTable2HelperTests(unittest.TestCase):
         self.assertIn('-0.0020 ± 0.0025 (tie)', deltas)
         self.assertIn('+0.200 ± 0.065', deltas)
 
+    def test_3d_mesh_parity_and_contact_stats(self) -> None:
+        from eval_encoder import (
+            compute_canonical_contact_stats,
+            compute_procrustes_3d_parity_mm,
+            format_mesh_3d_table,
+        )
+
+        # Identical rotated/scaled 3D mesh should produce ~0 mm Procrustes parity error.
+        torch.manual_seed(0)
+        flame_verts = torch.randn(2, 120, 3) * 0.08
+        flame_lm = torch.randn(2, 68, 3) * 0.05
+        gnm_verts = flame_verts * 2.5 + torch.tensor([0.3, -0.2, 0.5])
+        gnm_lm = flame_lm * 2.5 + torch.tensor([0.3, -0.2, 0.5])
+        parity = compute_procrustes_3d_parity_mm(gnm_verts, gnm_lm, flame_verts, flame_lm)
+        self.assertLess(parity['mesh_to_flame_mean_mm'], 1e-3)
+        self.assertLess(parity['lm3d_to_flame_mm'], 1e-3)
+
+        # Canonical neutral landmarks should give ~0 contact loss and 0 lip Z-shear.
+        neut_lm = torch.zeros(2, 68, 3)
+        neut_lm[:, [37, 38, 43, 44, 61, 62, 63], 1] = 0.01
+        stats = compute_canonical_contact_stats(neut_lm, neut_lm, scale=0.2)
+        self.assertAlmostEqual(stats['contact_loss_e6'], 0.0, places=5)
+        self.assertAlmostEqual(stats['lip_z_shear_e3'], 0.0, places=5)
+        self.assertAlmostEqual(stats['penetration_e3'], 0.0, places=5)
+
+        tbl = format_mesh_3d_table([
+            {'label': 'SMIRK-FLAME (baseline)', 'mesh_3d': {}},
+            {
+                'label': 'S2-ContactLap',
+                'mesh_3d': {
+                    'mesh_to_flame_mean_mm': 2.15,
+                    'mesh_to_flame_p95_mm': 4.80,
+                    'lm3d_to_flame_mm': 2.90,
+                    'contact_loss_e6': 2.07,
+                    'lip_z_shear_e3': 1.20,
+                    'penetration_e3': 0.05,
+                    'mesh_laplacian_e6': 2.10,
+                },
+            },
+        ])
+        self.assertIn('Mesh→FLAME Mean (mm)', tbl)
+        self.assertIn('2.15', tbl)
+
 
 if __name__ == '__main__':
     unittest.main()
