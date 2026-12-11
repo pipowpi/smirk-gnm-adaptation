@@ -282,23 +282,44 @@ def _benchmark_hockey_mask_slicing(
     full_v = int(gnm.template_vertex_positions.shape[0])
     hm_v = int(vertex_ids.numel())
 
-    # Introspect GNM blendshape attributes if exposed (standard gnm_pytorch linear blendshapes).
-    id_basis = getattr(gnm, 'identity_basis', None) or getattr(gnm, 'identity_blendshapes', None)
-    expr_basis = getattr(gnm, 'expression_basis', None) or getattr(gnm, 'expression_blendshapes', None)
-    template = gnm.template_vertex_positions.detach()
+    # Introspect GNM blendshape attributes safely (never use `or` on Tensors).
+    def _first_tensor(obj: Any, names: Sequence[str]) -> Optional[torch.Tensor]:
+        for attr in names:
+            val = getattr(obj, attr, None)
+            if isinstance(val, torch.Tensor):
+                return val.detach()
+        return None
 
-    # Always benchmark the exact einsum/matmul cost of full vs. hockey_mask vertex decoding.
-    if id_basis is not None and expr_basis is not None:
-        id_full = id_basis.detach()
-        ex_full = expr_basis.detach()
+    def _to_v_3_d(tensor: torch.Tensor, num_v: int, num_d: int) -> Optional[torch.Tensor]:
+        if tensor.ndim != 3:
+            return None
+        shape = tuple(tensor.shape)
+        if shape == (num_v, 3, num_d):
+            return tensor
+        if shape == (num_d, num_v, 3):
+            return tensor.permute(1, 2, 0).contiguous()
+        if shape == (num_v, num_d, 3):
+            return tensor.permute(0, 2, 1).contiguous()
+        if shape == (3, num_v, num_d):
+            return tensor.permute(1, 0, 2).contiguous()
+        return None
+
+    template = gnm.template_vertex_positions.detach()
+    id_dim = int(params['identity'].shape[1])
+    ex_dim = int(params['expression'].shape[1])
+    raw_id = _first_tensor(gnm, ('identity_basis', 'identity_blendshapes'))
+    raw_ex = _first_tensor(gnm, ('expression_basis', 'expression_blendshapes'))
+    id_full = _to_v_3_d(raw_id, full_v, id_dim) if raw_id is not None else None
+    ex_full = _to_v_3_d(raw_ex, full_v, ex_dim) if raw_ex is not None else None
+
+    # Always benchmark the exact GEMM cost of full vs. hockey_mask vertex decoding.
+    if id_full is not None and ex_full is not None:
         id_hm = id_full[vertex_ids]
         ex_hm = ex_full[vertex_ids]
         tpl_hm = template[vertex_ids]
         source = 'native_gnm_buffers'
     else:
         # Fallback: construct same-shape float32 blendshape tensors to measure exact GPU matmul savings.
-        id_dim = int(params['identity'].shape[1])
-        ex_dim = int(params['expression'].shape[1])
         id_full = torch.randn((full_v, 3, id_dim), device=device)
         ex_full = torch.randn((full_v, 3, ex_dim), device=device)
         id_hm = id_full[vertex_ids]
