@@ -37,3 +37,25 @@ venv/
 .mypy_cache/
 .DS_Store
 Thumbs.db
+
+# Local deliverables & raw evaluation dumps (may contain machine-specific paths)
+docs/SMIRK_GNM_Project_Overview.pdf
+docs/report/*.pptx
+docs/results/smirk_benchmark/
+docs/results/ablation_compare/
+docs/results/stage1_teacher_expressive/
+docs/results/**/*.json
+!docs/results/phase1_hockey_mask/summary.json
+docs/results/cv_upgrade/*.svg
+docs/results/cv_upgrade/ablation_progression_clay_clean.png
+docs/results/cv_upgrade/final_comparison_gallery.png
+docs/results/cv_upgrade/smirk_flame_demo/
+docs/results/cv_upgrade/stage1_teacher_robust_aug/
+docs/results/cv_upgrade/stage2_from_s1exp_semantic/
+docs/results/research_exp/dafoe_clay_compare_keyframes.png
+docs/results/research_exp/laplacian_stage2_clay_compare.png
+docs/results/research_exp/michael_basis_ceiling.png
+docs/results/research_exp/smooth_stage2_clay_compare.png
+docs/results/research_exp/transfer_grid_4x4_*.png
+docs/results/research_exp/transfer_unfrozen_recon.png
+docs/results/research_exp/val_*.png

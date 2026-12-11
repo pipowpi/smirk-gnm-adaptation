@@ -368,6 +368,24 @@
       "ref": "v0.6.0-contact-laplacian-final",
       "summary": "Completed 4-way 3D geometric regularization study for GNM's 350-dim regional basis in Stage 2: (1) Isotropic L2 prior (stage2_smooth_prior, expr_prior_weight=5e-3, 5 ep) over-damped valid expressions (FEED delta PSNR -0.166 dB, CelebA -0.301 dB); (2) Surface-graph Laplacian smoothness on canonical expression displacement ||L dV||^2 (stage2_laplacian_w500 & stage2_laplacian_w2000_huber, 5 ep) beat isotropic L2 on every metric (FEED delta PSNR +0.002 dB, best FEED blind AlexNet 0.3534) while a canonical 3D diagnostic revealed a 3.7x-4.2x orthographic-blind inner-lip |dZ| depth-shear explosion (0.0030 -> 0.0111-0.0154) invisible to surface Laplacians across open lip boundaries; (3) Canonical 3D cross-boundary lip/eyelid contact non-penetration + detached closed-contact Z-shear alignment (contact_geometry_loss, w=100) + light surface Laplacian (w=150) trained for 10 epochs (stage2_contact_w100_lap150_10ep) cut val_cnt ~3x (6.20e-6 -> 2.07e-6), visibly smoothed closed/pursed lip seams (dafoe.mp4 f=65), and became the strongest all-around final model: FEED delta PSNR +0.123 +/- 0.069 dB, best FEED Mouth L1 (0.04749, -0.00124 vs FLAME), best FEED DINOv2 (0.9479), best OOD CelebA+FFHQ generalization of all Stage 2 models (Face L1 0.04939 beating FLAME, PSNR 25.29 tying FLAME, DINOv2 0.9357 beating FLAME, blind AlexNet 0.4124), temporal stability parity on dafoe.mp4 (99 frames, Render dL1 0.03358 vs FLAME 0.03329, 22.20 vs 22.68 ms/frame), and clean 4x4 clay + neural expression transfer.",
       "reason": "Lock in final principled 3D-regularized zero-FLAME Stage 2 model (stage2_contact_w100_lap150_10ep) and complete the engineering ledger before final report and presentation drafting."
+    },
+    {
+      "id": "STEP-035",
+      "date": "2026-12-10",
+      "type": "milestone",
+      "commit": "d2796b3",
+      "ref": "feat/smirk-benchmark-eval",
+      "summary": "Implemented and completed SMIRK CVPR 2024 Table 2 fresh 5-epoch UNet benchmark (scripts/eval_smirk_table2_unet.py, 4k FEED + 4k CelebA+FFHQ train, N=300 val/split, seed=42) and direct 3D mesh quality / Procrustes parity metrics in scripts/eval_encoder.py (48/48 tests passing). On fresh-UNet Table 2, zero-FLAME stage2_contact_w100_lap150_10ep beat SMIRK-FLAME significantly on Face L1 (0.04773 vs 0.04888 FEED; 0.06596 vs 0.06753 CelebA), Mouth L1 (0.05655 vs 0.05908 FEED; 0.06833 vs 0.06966 CelebA), PSNR (+0.085 / +0.062 dB), and FEED SSIM (0.7838 vs 0.7799), while cutting closed-lip |dZ|/s 5.2x-9.5x and Mesh Laplacian 24%-26% at 2.46-2.56 mm Procrustes 3D parity to FLAME. Embedded boxed ablation grid (ablation_progression_clay_boxes.png), DINOv2 readout, and Phase 2 roadmap into docs/REPORT.md and docs/report/smirk_gnm_report.tex.",
+      "reason": "Provide unbiased SMIRK-protocol evaluation across differing 3DMM topologies without FLAME-generator bias and close all TA morning-call requirements."
+    },
+    {
+      "id": "STEP-036",
+      "date": "2026-12-11",
+      "type": "docs",
+      "commit": "feat/smirk-benchmark-eval",
+      "ref": "main",
+      "summary": "Added docs/EXPERIMENT_LOG.md mapping every training run, evaluation table, and tracked figure in docs/results/ to its exact dataset, parameter class, hyperparameters, target/ground truth, and script/config; cleaned .gitignore for local presentation binaries and raw server eval JSONs.",
+      "reason": "Guarantee full auditability and clean Git status ahead of final report submission and presentation."
     }
   ],
   "bugs": [
@@ -523,6 +541,15 @@
       "fix": "Added a direct huggingface_hub.hf_hub_download fallback (model.safetensors with pytorch_model.bin fallback) into timm.create_model(..., pretrained=False) inside DINOv2SemanticLoss.__init__.",
       "commit": "d04d9b2",
       "regression_test": "scripts/train_encoder.py --config configs/experiments/stage2_from_s1exp_semantic.json"
+    },
+    {
+      "id": "BUG-018",
+      "date": "2026-12-10",
+      "symptom": "Unit tests for Procrustes 3D surface distance showed ~1e-4 float32 residual error on identical point clouds.",
+      "root_cause": "Default torch.cdist() uses matrix-multiplication expansion ||a||^2 + ||b||^2 - 2 a.b, which suffers catastrophic float32 cancellation on near-zero 3D vertex distances.",
+      "fix": "Switched torch.cdist() calls in scripts/eval_encoder.py to compute_mode=donot_use_mm_for_euclid_dist for exact Euclidean distances.",
+      "commit": "4db969d",
+      "regression_test": "tests/test_eval_metrics.py"
     }
   ]
 }
