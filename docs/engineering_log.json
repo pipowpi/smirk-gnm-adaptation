@@ -47,6 +47,19 @@
       ],
       "tradeoff": "Uses frozen FLAME teacher only in Stage 1 for fast convergence onto SmirkGenerator's manifold; Stage 2 and inference use zero FLAME.",
       "commit": "23c9857"
+    },
+    {
+      "id": "DEC-005",
+      "date": "2026-12-10",
+      "topic": "3D geometric regularization for high-dimensional regional expression basis in Stage 2",
+      "choice": "Combine canonical 3D cross-boundary lip/eyelid contact non-penetration + detached closed-contact Z-shear alignment (contact_weight=100) with light surface-graph Laplacian smoothness on canonical expression displacement (laplacian_weight=150).",
+      "alternatives": [
+        "Unregularized Stage 2 (3.7x-4.2x orthographic-blind inner-lip |dZ| depth shear and weaker OOD generalization)",
+        "Isotropic L2 expression prior 5e-3 (over-damped valid macro expressions across 350 dims, -0.166/-0.301 dB PSNR)",
+        "High-weight surface Laplacian alone (w=500-2000; topologically blind across open lip/eye slits and softened brow furrows)"
+      ],
+      "tradeoff": "Cuts closed-contact 3D depth shear by ~3x and improves OOD CelebA+FFHQ generalization and FEED Mouth L1 over unregularized Stage 2 while retaining full macro-expression amplitude and real-time inference speed.",
+      "commit": "e85b7d8"
     }
   ],
   "steps": [
@@ -337,6 +350,24 @@
       "ref": "feat/gnm-encoder-training",
       "summary": "Completed final 2-GPU runs (stage2_from_s1robust_semantic Ep 10 best val_total=0.08998, val_recon=0.04475, val_sem=0.0518, replay_recon=0.05599; stage1_teacher_midface_crease Ep 13 best val_total=0.08673, val_rl1=0.03168), upgraded scripts/eval_encoder.py with Render Grad L1, blind ImageNet AlexNet perceptual distance (inside shared FLAME mask), and paired 95% confidence intervals vs. SMIRK-FLAME (N=300 each on unseen FEED val and held-out CelebA+FFHQ val), and audited 8-face gallery (final_comparison_gallery.png). On held-out CelebA+FFHQ val, stage1_teacher_robust_aug achieved a 5-for-5 statistical tie with SMIRK-FLAME across every blind metric (delta PSNR +0.006 +/- 0.063 dB, SSIM -0.0007 +/- 0.0009, Face L1 -0.00035 +/- 0.00045, Mouth L1 +0.00053 +/- 0.00079, blind AlexNet +0.0005 +/- 0.0026; Sil IoU 0.9686, 3.24 ms/img). stage2_from_s1robust_semantic recovered visibly stronger 3D clay expressions across 7/8 unseen faces and achieved a small statistically significant pixel gain on unseen FEED val (delta PSNR +0.161 +/- 0.062 dB, SSIM +0.0020 +/- 0.0008, Face L1 -0.00065 +/- 0.00036) plus CelebA+FFHQ PSNR/SSIM parity (+0.002 +/- 0.072 dB / -0.0008 +/- 0.0011) at a quantified ~1.0-1.1% blind AlexNet trade-off (+0.0037 FEED / +0.0046 CelebA+FFHQ) and ~2% silhouette IoU trade-off (0.9416 / 0.9516) due to the frozen FLAME-trained SmirkGenerator, with MediaPipe NME and DINOv2 Sim explicitly flagged as Stage 2 training objectives. stage1_teacher_midface_crease was confirmed as a negative ablation (statistically worse CelebA+FFHQ PSNR -0.094 +/- 0.066 dB and blind AlexNet +0.0050 without sharpening OOD nasolabial creases).",
       "reason": "Establish statistically rigorous parity with SMIRK-FLAME using paired 95% CIs and a truly blind AlexNet perceptual metric, sign off multi-face visual quality, and lock in hero Stage 1 (stage1_teacher_robust_aug) and Stage 2 (stage2_from_s1robust_semantic) checkpoints."
+    },
+    {
+      "id": "STEP-033",
+      "date": "2026-12-10",
+      "type": "experiment",
+      "commit": "1d30f90",
+      "ref": "v0.5.1-causal-diagnostics",
+      "summary": "Added scripts/eval_video_jitter.py, scripts/make_expression_transfer_grid.py, --allow-scratch-selfsup, and --unfreeze-generator in scripts/train_encoder.py and completed causal/diagnostic benchmarks: (1) Single-image GNM basis ceiling fit on test_image1.png (fit_single.py --hockey-mask) achieved Sil IoU 0.9613, mouth_render_l1 0.01362, gnm_hull_mae 0.01999 vs flame_hull_mae 0.01913, proving GNM's 350-dim basis is not the bottleneck for OOD creases; (2) stage2_zero_flame_scratch (5 ep without Stage 1 warm-start) degraded FEED delta PSNR to -0.456 +/- 0.084 dB, delta AlexNet +0.0214 (5x worse), and Sil IoU 0.8963 with visible dome-forehead collapse, causally proving DEC-004; (3) stage2_unfrozen_gen (5 ep, generator_lr=1e-5) boosted in-domain FEED PSNR (+0.517 dB) but regressed OOD CelebA+FFHQ SSIM (-0.0128 +/- 0.0029) with no-GAN L1 skin blur and mask-boundary halo, validating keeping SmirkGenerator frozen.",
+      "reason": "Provide causal empirical evidence for every core architectural choice (two-stage warm-start, frozen translator, GNM basis capacity) ahead of the final report and presentation."
+    },
+    {
+      "id": "STEP-034",
+      "date": "2026-12-10",
+      "type": "milestone",
+      "commit": "e85b7d8",
+      "ref": "v0.6.0-contact-laplacian-final",
+      "summary": "Completed 4-way 3D geometric regularization study for GNM's 350-dim regional basis in Stage 2: (1) Isotropic L2 prior (stage2_smooth_prior, expr_prior_weight=5e-3, 5 ep) over-damped valid expressions (FEED delta PSNR -0.166 dB, CelebA -0.301 dB); (2) Surface-graph Laplacian smoothness on canonical expression displacement ||L dV||^2 (stage2_laplacian_w500 & stage2_laplacian_w2000_huber, 5 ep) beat isotropic L2 on every metric (FEED delta PSNR +0.002 dB, best FEED blind AlexNet 0.3534) while a canonical 3D diagnostic revealed a 3.7x-4.2x orthographic-blind inner-lip |dZ| depth-shear explosion (0.0030 -> 0.0111-0.0154) invisible to surface Laplacians across open lip boundaries; (3) Canonical 3D cross-boundary lip/eyelid contact non-penetration + detached closed-contact Z-shear alignment (contact_geometry_loss, w=100) + light surface Laplacian (w=150) trained for 10 epochs (stage2_contact_w100_lap150_10ep) cut val_cnt ~3x (6.20e-6 -> 2.07e-6), visibly smoothed closed/pursed lip seams (dafoe.mp4 f=65), and became the strongest all-around final model: FEED delta PSNR +0.123 +/- 0.069 dB, best FEED Mouth L1 (0.04749, -0.00124 vs FLAME), best FEED DINOv2 (0.9479), best OOD CelebA+FFHQ generalization of all Stage 2 models (Face L1 0.04939 beating FLAME, PSNR 25.29 tying FLAME, DINOv2 0.9357 beating FLAME, blind AlexNet 0.4124), temporal stability parity on dafoe.mp4 (99 frames, Render dL1 0.03358 vs FLAME 0.03329, 22.20 vs 22.68 ms/frame), and clean 4x4 clay + neural expression transfer.",
+      "reason": "Lock in final principled 3D-regularized zero-FLAME Stage 2 model (stage2_contact_w100_lap150_10ep) and complete the engineering ledger before final report and presentation drafting."
     }
   ],
   "bugs": [
