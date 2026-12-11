@@ -6,16 +6,21 @@ import sys
 import unittest
 from pathlib import Path
 
-import numpy as np
-
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / 'scripts'))
 sys.path.insert(0, str(REPO_ROOT / 'src'))
 
-from run_vision_lead_checks import compute_ood_coverage_stats, compute_shape_invariance_stats
+try:
+    import numpy as np
+    from run_vision_lead_checks import compute_ood_coverage_stats, compute_shape_invariance_stats
+
+    HAS_VISION_DEPS = True
+except ImportError:
+    HAS_VISION_DEPS = False
 
 
 class TestVisionLeadChecks(unittest.TestCase):
+    @unittest.skipUnless(HAS_VISION_DEPS, 'numpy/torch not installed in stdlib test environment')
     def test_shape_invariance_constant_vs_noisy(self) -> None:
         const = np.tile(np.array([1.0, -2.0, 0.5, 0.25]), (20, 1))
         st_const = compute_shape_invariance_stats(const)
@@ -28,6 +33,7 @@ class TestVisionLeadChecks(unittest.TestCase):
         self.assertGreater(st_noisy['rel_l2_dispersion'], 0.1)
         self.assertLess(st_noisy['mean_cos_to_centroid'], 0.995)
 
+    @unittest.skipUnless(HAS_VISION_DEPS, 'numpy/torch not installed in stdlib test environment')
     def test_ood_coverage_in_dist_vs_far_ood(self) -> None:
         rng = np.random.default_rng(7)
         train = rng.normal(0.0, 1.0, size=(200, 16))

@@ -178,23 +178,43 @@ class TestExperimentTracking(unittest.TestCase):
             self.assertAlmostEqual(eval_runs['stage2_dyn_gradbal_10ep']['metrics']['feed.psnr_db'], 27.09)
             self.assertIn(eval_path, eval_runs['stage2_dyn_gradbal_10ep']['artifacts'])
 
-    def test_plot_report_figures_loads_committed_feed_jsons(self) -> None:
+    def test_plot_report_figures_loads_feed_jsons_and_defaults(self) -> None:
         import plot_report_figures as prf
 
-        records = prf.load_feed_eval_records(REPO_ROOT)
-        for key in (
-            'SMIRK-FLAME (baseline)',
-            'stage1_teacher_robust_aug',
-            'stage2_from_s1robust_semantic',
-            'stage2_laplacian_w500',
-            'stage2_contact_w100_10ep',
-            'stage2_contact_w100_lap150_10ep',
-        ):
-            self.assertIn(key, records)
-        hero = records['stage2_contact_w100_lap150_10ep']
-        self.assertIn('mesh_3d', hero)
-        self.assertIn('region_nme_mp', hero)
-        self.assertIn('paired_delta_vs_flame', hero)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            res = root / 'docs' / 'results'
+            (res / 'cv_upgrade').mkdir(parents=True)
+            (res / 'smirk_benchmark').mkdir(parents=True)
+
+            (res / 'cv_upgrade' / 'eval_ablation_ladder_feed.json').write_text(json.dumps({
+                'data_dir': '/data/feed_v1',
+                'results': [
+                    {'label': 'SMIRK-FLAME', 'inner_nme_mp': 0.075, 'psnr_db': 26.8},
+                    {'label': 'stage2_contact_w100', 'inner_nme_mp': 0.062, 'render_l1': 0.041},
+                    {'label': 'stage2_contact_w100_lap150_10ep', 'inner_nme_mp': 0.061, 'render_l1': 0.040},
+                ],
+            }))
+            (res / 'smirk_benchmark' / 'eval_mesh3d_feed.json').write_text(json.dumps({
+                'data_dir': '/data/feed_v1',
+                'results': [
+                    {
+                        'label': 'stage2_contact_w100_lap150_10ep',
+                        'mesh_3d': {'lip_z_shear_e3': 0.63, 'mesh_laplacian_e6': 2.54},
+                        'region_nme_mp': {'brows': 0.08, 'nose': 0.04, 'eyes': 0.05, 'outer_lips': 0.05, 'inner_lips': 0.05},
+                        'paired_delta_vs_flame': {'psnr_db': {'mean_diff': 0.097, 'ci95_half': 0.046}},
+                    },
+                ],
+            }))
+
+            records = prf.load_feed_eval_records(root)
+            self.assertIn('SMIRK-FLAME (baseline)', records)
+            self.assertIn('stage2_contact_w100_10ep', records)
+            hero = records['stage2_contact_w100_lap150_10ep']
+            self.assertEqual(hero['inner_nme_mp'], 0.061)
+            self.assertIn('mesh_3d', hero)
+            self.assertIn('region_nme_mp', hero)
+            self.assertIn('paired_delta_vs_flame', hero)
 
         vl = prf.load_vision_lead_metrics(None)
         self.assertAlmostEqual(vl['latency_ms']['batch_1']['SMIRK-GNM']['total'], 31.64)
