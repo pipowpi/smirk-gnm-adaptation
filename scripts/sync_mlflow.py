@@ -5,8 +5,8 @@ Stores SQLite metadata in ``$MLFLOW_HOME/mlflow.db`` and artifacts in ``$MLFLOW_
 
 Usage (on laptop or server):
     export MLFLOW_HOME="$HOME/mlflow_store"
-    python scripts/sync_mlflow.py --backfill
-    python scripts/sync_mlflow.py --ledger /path/to/outputs/experiment_runs.jsonl
+    python scripts/sync_mlflow.py --backfill --extra-artifacts-dir "/path/to/external_pngs"
+    python scripts/sync_mlflow.py --ledger /path/to/outputs/experiment_runs.jsonl --eval-json /path/to/eval_feed.json
     mlflow ui --backend-store-uri "sqlite:///$MLFLOW_HOME/mlflow.db" --default-artifact-root "$MLFLOW_HOME/mlruns"
 """
 from __future__ import annotations
@@ -16,7 +16,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -89,6 +89,19 @@ HISTORICAL_CLI_RUNS: Dict[str, Dict[str, Any]] = {
         'epochs': 10,
     },
 }
+
+# External diagnostic PNGs stored outside Git (synced via --extra-artifacts-dir).
+EXTERNAL_ARTIFACT_RULES: Dict[str, List[str]] = {
+    'oracle_ood_fit_comparison.png': ['stage2_contact_w100_lap150_10ep'],
+    'mediapipe_ceiling_audit.png': ['stage2_contact_w100_lap150_10ep', 'SMIRK-FLAME'],
+    'dyn_gradbal_genadapt_clay_compare.png': [
+        'stage2_dyn_gradbal_10ep',
+        'stage2_gnm_gen_adapted_10ep',
+        'stage2_contact_w100_lap150_10ep',
+    ],
+}
+
+IMAGE_EXTENSIONS = {'.png', '.jpg', '.jpeg'}
 
 
 def resolve_mlflow_home() -> Path:
@@ -286,52 +299,12 @@ def _collect_historical_runs(repo_root: Path) -> Dict[str, Dict[str, Any]]:
     for jp in sorted(results_root.rglob('eval_*.json')):
         if jp.name == 'eval_smirk_table2_unet.json':
             continue
-        data = json.loads(jp.read_text())
-        data_dir_str = str(data.get('data_dir', '')).lower()
-        split_tag = 'feed' if 'feed' in data_dir_str or 'feed' in jp.stem else 'celeba'
-        for row in data.get('results', []):
-            name = _canonical_name(str(row.get('label', 'unknown')))
-            rec = _ensure(name)
-            if name not in all_cfgs and name != 'SMIRK-FLAME':
-                rec['params'].update(
-                    _build_model_and_target_params(name, {'stage': row.get('stage', 'unknown')}, datasets_meta)
-                )
-            if row.get('stage'):
-                rec['tags']['stage'] = str(row['stage'])
-            if row.get('epoch') is not None:
-                rec['params'].setdefault('eval_epoch', str(row['epoch']))
-            for metric_key in (
-                'silhouette_iou', 'render_l1', 'render_grad_l1', 'inner_nme_mp',
-                'recon_face_l1', 'recon_mouth_l1', 'psnr_db', 'ssim',
-                'alexnet_dist', 'dinov2_sim', 'gpu_latency_ms',
-            ):
-                if isinstance(row.get(metric_key), (int, float)):
-                    rec['metrics'][f'{split_tag}.{metric_key}'] = float(row[metric_key])
-            if isinstance(row.get('region_nme_mp'), dict):
-                _flatten_numeric(f'{split_tag}.nme', row['region_nme_mp'], rec['metrics'])
-            if isinstance(row.get('mesh_3d'), dict):
-                _flatten_numeric(f'{split_tag}.mesh3d', row['mesh_3d'], rec['metrics'])
+        _ingest_eval_json(jp, runs, all_cfgs, datasets_meta)
 
     # 3. SMIRK Table 2 fresh 5-epoch UNet benchmark JSON.
     t2_path = results_root / 'smirk_benchmark' / 'eval_smirk_table2_unet.json'
     if t2_path.is_file():
-        t2 = json.loads(t2_path.read_text())
-        for split_name, payload in (t2.get('eval_results') or {}).items():
-            split_tag = 'feed' if 'feed' in split_name.lower() else 'celeba'
-            for row in payload.get('rows', []):
-                name = _canonical_name(str(row.get('label', 'unknown')))
-                rec = _ensure(name)
-                for mk in ('face_l1', 'vgg_loss', 'mouth_l1', 'alexnet_dist', 'psnr_db', 'ssim'):
-                    if isinstance(row.get(mk), (int, float)):
-                        rec['metrics'][f'table2.{split_tag}.{mk}'] = float(row[mk])
-        for label, hist in (t2.get('train_histories') or {}).items():
-            name = _canonical_name(label)
-            rec = _ensure(name)
-            for ep_rec in hist:
-                step = int(ep_rec['epoch'])
-                rec['step_metrics'].setdefault(step, {})['table2.unet_train_total'] = float(ep_rec['train_total'])
-                rec['step_metrics'][step]['table2.unet_train_l1'] = float(ep_rec['train_l1'])
-                rec['step_metrics'][step]['table2.unet_train_vgg'] = float(ep_rec['train_vgg'])
+        _ingest_eval_json(t2_path, runs, all_cfgs, datasets_meta)
 
     # 4. Temporal video jitter JSON (dafoe.mp4).
     jitter_path = results_root / 'research_exp' / 'dafoe_final_jitter.json'
@@ -347,17 +320,15 @@ def _collect_historical_runs(repo_root: Path) -> Dict[str, Dict[str, Any]]:
             if isinstance(row.get('jitter_accel_iod'), dict):
                 _flatten_numeric('dafoe.jitter', row['jitter_accel_iod'], rec['metrics'])
 
-    # 5. Attach key curated PNG artifacts to matching runs.
-    artifact_map = {
-        'stage2_contact_w100_lap150_10ep': [
-            results_root / 'research_exp' / 'contact_stage2_clay_compare.png',
-            results_root / 'research_exp' / 'dafoe_final_compare_keyframes.png',
-            results_root / 'research_exp' / 'transfer_final_4x4_clay.png',
-            results_root / 'research_exp' / 'transfer_final_4x4_recon.png',
-        ],
-        'stage2_from_s1robust_semantic': [
-            results_root / 'cv_upgrade' / 'ablation_progression_clay_boxes.png',
-            results_root / 'research_exp' / 'contact_stage2_clay_compare.png',
+    # 5. Attach all curated PNG artifacts in docs/results/ to matching runs.
+    artifact_map: Dict[str, List[Path]] = {
+        'SMIRK-FLAME': [
+            results_root / 'cv_upgrade' / 'smirk_flame_demo' / 'test_image1.png',
+            results_root / 'cv_upgrade' / 'smirk_flame_demo' / 'test_image2.png',
+            results_root / 'phase1_hockey_mask' / 'comparison.png',
+            results_root / 'phase1_hockey_mask' / 'diff_heatmap.png',
+            results_root / 'research_exp' / 'michael_basis_ceiling.png',
+            results_root / 'cv_upgrade' / 'final_comparison_gallery.png',
         ],
         'stage1_teacher_celeba_5k_v2': [
             results_root / 'stage1_teacher_celeba_5k_v2' / 'val_epoch_0015.png',
@@ -366,10 +337,90 @@ def _collect_historical_runs(repo_root: Path) -> Dict[str, Dict[str, Any]]:
         'stage1_teacher_celeba_ffhq_20k': [
             results_root / 'stage1_teacher_celeba_ffhq_20k' / 'val_epoch_0015.png',
             results_root / 'stage1_teacher_celeba_ffhq_20k' / 'demo_test_image1.png',
+            results_root / 'stage1_teacher_celeba_ffhq_20k' / 'demo_test_image2.png',
+        ],
+        'stage1_teacher_expressive': [
+            results_root / 'stage1_teacher_expressive' / 'val_epoch_0015.png',
+            results_root / 'stage1_teacher_expressive' / 'test_image1.png',
+            results_root / 'stage1_teacher_expressive' / 'test_image2.png',
+        ],
+        'stage1_teacher_robust_aug': [
+            results_root / 'cv_upgrade' / 'stage1_teacher_robust_aug' / 'test_image1.png',
+            results_root / 'cv_upgrade' / 'stage1_teacher_robust_aug' / 'test_image2.png',
+            results_root / 'cv_upgrade' / 'ablation_progression_clay_boxes.png',
+            results_root / 'cv_upgrade' / 'ablation_progression_clay_clean.png',
         ],
         'stage2_selfsup_feed': [
             results_root / 'stage2_selfsup_feed' / 'val_epoch_0010.png',
             results_root / 'stage2_selfsup_feed' / 'test_image1.png',
+            results_root / 'stage2_selfsup_feed' / 'test_image2.png',
+        ],
+        'stage2_selfsup_brow_only': [
+            results_root / 'ablation_compare' / 'stage2_selfsup_brow_only' / 'test_image1.png',
+            results_root / 'ablation_compare' / 'stage2_selfsup_brow_only' / 'test_image2.png',
+        ],
+        'stage2_from_s1exp_brow_only': [
+            results_root / 'ablation_compare' / 'stage2_from_s1exp_brow_only' / 'test_image1.png',
+            results_root / 'ablation_compare' / 'stage2_from_s1exp_brow_only' / 'test_image2.png',
+        ],
+        'stage2_from_s1exp_smirk_cycle': [
+            results_root / 'ablation_compare' / 'stage2_from_s1exp_smirk_cycle' / 'test_image1.png',
+            results_root / 'ablation_compare' / 'stage2_from_s1exp_smirk_cycle' / 'test_image2.png',
+        ],
+        'stage2_from_s1exp_smirk_cycle_frozen_expr': [
+            results_root / 'ablation_compare' / 'stage2_from_s1exp_smirk_cycle_frozen_expr' / 'test_image1.png',
+            results_root / 'ablation_compare' / 'stage2_from_s1exp_smirk_cycle_frozen_expr' / 'test_image2.png',
+        ],
+        'stage2_from_s1exp_semantic': [
+            results_root / 'cv_upgrade' / 'stage2_from_s1exp_semantic' / 'test_image1.png',
+            results_root / 'cv_upgrade' / 'stage2_from_s1exp_semantic' / 'test_image2.png',
+            results_root / 'cv_upgrade' / 'final_comparison_gallery.png',
+        ],
+        'stage2_from_s1robust_semantic': [
+            results_root / 'cv_upgrade' / 'ablation_progression_clay_boxes.png',
+            results_root / 'cv_upgrade' / 'ablation_progression_clay_clean.png',
+            results_root / 'cv_upgrade' / 'final_comparison_gallery.png',
+            results_root / 'research_exp' / 'contact_stage2_clay_compare.png',
+            results_root / 'research_exp' / 'smooth_stage2_clay_compare.png',
+            results_root / 'research_exp' / 'laplacian_stage2_clay_compare.png',
+            results_root / 'research_exp' / 'dafoe_clay_compare_keyframes.png',
+            results_root / 'research_exp' / 'transfer_grid_4x4_clay.png',
+            results_root / 'research_exp' / 'transfer_grid_4x4_recon.png',
+        ],
+        'stage2_zero_flame_scratch': [
+            results_root / 'research_exp' / 'val_zero_flame_scratch_ep5.png',
+        ],
+        'stage2_unfrozen_gen': [
+            results_root / 'research_exp' / 'val_unfrozen_gen_ep3.png',
+            results_root / 'research_exp' / 'transfer_unfrozen_recon.png',
+        ],
+        'stage2_smooth_prior': [
+            results_root / 'research_exp' / 'val_smooth_prior_ep5.png',
+            results_root / 'research_exp' / 'smooth_stage2_clay_compare.png',
+        ],
+        'stage2_laplacian_w500': [
+            results_root / 'research_exp' / 'val_laplacian_w500_ep5.png',
+            results_root / 'research_exp' / 'laplacian_stage2_clay_compare.png',
+        ],
+        'stage2_laplacian_w2000_huber': [
+            results_root / 'research_exp' / 'val_laplacian_w2000_huber_ep5.png',
+            results_root / 'research_exp' / 'laplacian_stage2_clay_compare.png',
+            results_root / 'research_exp' / 'dafoe_clay_compare_keyframes.png',
+        ],
+        'stage2_contact_w100': [
+            results_root / 'research_exp' / 'val_contact_w100_ep10.png',
+            results_root / 'research_exp' / 'contact_stage2_clay_compare.png',
+        ],
+        'stage2_contact_w100_lap150_10ep': [
+            results_root / 'research_exp' / 'val_contact_w100_lap150_ep10.png',
+            results_root / 'research_exp' / 'contact_stage2_clay_compare.png',
+            results_root / 'research_exp' / 'dafoe_final_compare_keyframes.png',
+            results_root / 'research_exp' / 'transfer_final_4x4_clay.png',
+            results_root / 'research_exp' / 'transfer_final_4x4_recon.png',
+            results_root / 'research_exp' / 'michael_basis_ceiling.png',
+            results_root / 'cv_upgrade' / 'ablation_progression_clay_boxes.png',
+            results_root / 'cv_upgrade' / 'ablation_progression_clay_clean.png',
+            results_root / 'cv_upgrade' / 'final_comparison_gallery.png',
         ],
     }
     for name, paths in artifact_map.items():
@@ -377,6 +428,121 @@ def _collect_historical_runs(repo_root: Path) -> Dict[str, Dict[str, Any]]:
             runs[name]['artifacts'].extend([p for p in paths if p.is_file()])
 
     return runs
+
+
+def _ingest_eval_json(
+    jp: Path,
+    runs: Dict[str, Dict[str, Any]],
+    all_cfgs: Dict[str, Dict[str, Any]],
+    datasets_meta: Dict[str, Any],
+    attach_artifact: bool = False,
+) -> List[str]:
+    """Ingest an eval_encoder.py or eval_smirk_table2_unet.py JSON into ``runs``."""
+    data = json.loads(jp.read_text())
+    touched: List[str] = []
+
+    def _ensure(name: str) -> Dict[str, Any]:
+        if name not in runs:
+            runs[name] = {
+                'params': {},
+                'metrics': {},
+                'tags': {'source': 'eval_json'},
+                'artifacts': [],
+                'step_metrics': {},
+            }
+        return runs[name]
+
+    if 'eval_results' in data and isinstance(data['eval_results'], dict):
+        for split_name, payload in (data.get('eval_results') or {}).items():
+            split_tag = 'feed' if 'feed' in split_name.lower() else 'celeba'
+            for row in payload.get('rows', []):
+                name = _canonical_name(str(row.get('label', 'unknown')))
+                rec = _ensure(name)
+                for mk in ('face_l1', 'vgg_loss', 'mouth_l1', 'alexnet_dist', 'psnr_db', 'ssim'):
+                    if isinstance(row.get(mk), (int, float)):
+                        rec['metrics'][f'table2.{split_tag}.{mk}'] = float(row[mk])
+                if attach_artifact:
+                    rec['artifacts'].append(jp)
+                touched.append(name)
+        for label, hist in (data.get('train_histories') or {}).items():
+            name = _canonical_name(label)
+            rec = _ensure(name)
+            for ep_rec in hist:
+                step = int(ep_rec['epoch'])
+                rec['step_metrics'].setdefault(step, {})['table2.unet_train_total'] = float(ep_rec['train_total'])
+                rec['step_metrics'][step]['table2.unet_train_l1'] = float(ep_rec['train_l1'])
+                rec['step_metrics'][step]['table2.unet_train_vgg'] = float(ep_rec['train_vgg'])
+        return sorted(set(touched))
+
+    data_dir_str = str(data.get('data_dir', '')).lower()
+    split_tag = 'feed' if 'feed' in data_dir_str or 'feed' in jp.stem.lower() else 'celeba'
+    for row in data.get('results', []):
+        name = _canonical_name(str(row.get('label', 'unknown')))
+        rec = _ensure(name)
+        if name not in all_cfgs and name != 'SMIRK-FLAME' and not rec['params']:
+            rec['params'].update(
+                _build_model_and_target_params(name, {'stage': row.get('stage', 'unknown')}, datasets_meta)
+            )
+        if row.get('stage'):
+            rec['tags']['stage'] = str(row['stage'])
+        if row.get('epoch') is not None:
+            rec['params'].setdefault('eval_epoch', str(row['epoch']))
+        for metric_key in (
+            'silhouette_iou', 'render_l1', 'render_grad_l1', 'inner_nme_mp',
+            'recon_face_l1', 'recon_mouth_l1', 'psnr_db', 'ssim',
+            'alexnet_dist', 'dinov2_sim', 'gpu_latency_ms',
+        ):
+            if isinstance(row.get(metric_key), (int, float)):
+                rec['metrics'][f'{split_tag}.{metric_key}'] = float(row[metric_key])
+        if isinstance(row.get('region_nme_mp'), dict):
+            _flatten_numeric(f'{split_tag}.nme', row['region_nme_mp'], rec['metrics'])
+        if isinstance(row.get('mesh_3d'), dict):
+            _flatten_numeric(f'{split_tag}.mesh3d', row['mesh_3d'], rec['metrics'])
+        if attach_artifact:
+            rec['artifacts'].append(jp)
+        touched.append(name)
+    return sorted(set(touched))
+
+
+def _discover_extra_artifacts(
+    extra_dirs: Sequence[Path],
+    known_run_names: Iterable[str],
+) -> Dict[str, List[Path]]:
+    """Discover external PNG/JPG/JSON artifacts in ``extra_dirs`` and map them to runs."""
+    known = sorted(set(known_run_names))
+    found: Dict[str, List[Path]] = {}
+
+    def _add(run_name: str, path: Path) -> None:
+        bucket = found.setdefault(run_name, [])
+        if path not in bucket:
+            bucket.append(path)
+
+    for raw_dir in extra_dirs:
+        base = raw_dir.expanduser().resolve()
+        if not base.is_dir():
+            continue
+        # 1. Explicit diagnostic filename rules (top-level and vision_lead_checks/).
+        search_roots = [base]
+        vlc = base / 'vision_lead_checks'
+        if vlc.is_dir():
+            search_roots.append(vlc)
+        for sroot in search_roots:
+            for fname, targets in EXTERNAL_ARTIFACT_RULES.items():
+                cand = sroot / fname
+                if cand.is_file():
+                    for run_name in targets:
+                        _add(run_name, cand)
+        # 2. Convention matching: <extra_dir>/<run_name>/* and <extra_dir>/<run_name>*.png.
+        for run_name in known:
+            sub = base / run_name
+            if sub.is_dir():
+                for child in sorted(sub.iterdir()):
+                    if child.is_file() and child.suffix.lower() in (IMAGE_EXTENSIONS | {'.json'}):
+                        _add(run_name, child)
+            for child in sorted(base.glob(f'{run_name}*')):
+                if child.is_file() and child.suffix.lower() in IMAGE_EXTENSIONS:
+                    _add(run_name, child)
+    return found
 
 
 def _short_digest(text: str) -> str:
@@ -633,14 +799,23 @@ def _upsert_mlflow_run(
         return run.info.run_id
 
 
-def sync_ledger(mlflow: Any, experiment_id: str, ledger_path: Path) -> int:
-    """Ingest future runs from ``experiment_runs.jsonl`` (plus per-epoch ``metrics.jsonl`` if present)."""
-    count = 0
+def sync_ledger(
+    mlflow: Any,
+    experiment_id: str,
+    ledger_path: Path,
+    extra_artifacts_dirs: Sequence[Path] = (),
+) -> int:
+    """Ingest future runs from ``experiment_runs.jsonl`` (plus per-epoch ``metrics.jsonl`` and PNGs)."""
+    records: List[Dict[str, Any]] = []
     for line in ledger_path.read_text().splitlines():
         line = line.strip()
-        if not line:
-            continue
-        rec = json.loads(line)
+        if line:
+            records.append(json.loads(line))
+    run_names = [str(r.get('run_name', 'unnamed')) for r in records]
+    extra_map = _discover_extra_artifacts(extra_artifacts_dirs, run_names) if extra_artifacts_dirs else {}
+
+    count = 0
+    for rec in records:
         run_name = str(rec.get('run_name', 'unnamed'))
         params: Dict[str, str] = {str(k): str(v) for k, v in (rec.get('hyperparameters') or {}).items()}
         for k, v in (rec.get('parameter_class') or {}).items():
@@ -675,18 +850,21 @@ def sync_ledger(mlflow: Any, experiment_id: str, ledger_path: Path) -> int:
                 _flatten_numeric('val', ep.get('val') or {}, step_metrics[s])
         artifacts: List[Path] = []
         if run_dir.is_dir():
-            artifacts.extend(sorted(run_dir.glob('val_epoch_*.png')))
+            for child in sorted(run_dir.iterdir()):
+                if child.is_file() and child.suffix.lower() in IMAGE_EXTENSIONS:
+                    artifacts.append(child)
             for fname in ('run_manifest.json', 'config.json'):
                 fp = run_dir / fname
                 if fp.is_file():
                     artifacts.append(fp)
+        artifacts.extend(extra_map.get(run_name, []))
         _upsert_mlflow_run(mlflow, experiment_id, run_name, params, metrics, tags, step_metrics, artifacts)
         count += 1
     return count
 
 
 def main() -> None:
-    """Backfill historical runs and/or sync experiment_runs.jsonl into local MLflow."""
+    """Backfill historical runs and/or sync experiment_runs.jsonl, eval JSONs, and external PNGs."""
     mlflow_home = resolve_mlflow_home()
     default_db = mlflow_home / 'mlflow.db'
     default_artifacts = mlflow_home / 'mlruns'
@@ -698,6 +876,20 @@ def main() -> None:
     parser.add_argument('--experiment', type=str, default='smirk-gnm')
     parser.add_argument('--backfill', action='store_true', help='Restore all historical runs from repo configs & docs/results/')
     parser.add_argument('--ledger', type=Path, default=None, help='Path to experiment_runs.jsonl to sync')
+    parser.add_argument(
+        '--extra-artifacts-dir',
+        type=Path,
+        action='append',
+        default=[],
+        help='Repeatable directory of external PNG/JPG/JSON artifacts outside Git to attach to matching runs',
+    )
+    parser.add_argument(
+        '--eval-json',
+        type=Path,
+        action='append',
+        default=[],
+        help='Repeatable path to external eval_encoder.py or eval_smirk_table2_unet.py JSON to ingest',
+    )
     args = parser.parse_args()
 
     try:
@@ -711,8 +903,14 @@ def main() -> None:
         args.experiment, artifact_location=args.artifact_root.resolve().as_uri()
     )
 
+    did_work = False
     if args.backfill:
         hist = _collect_historical_runs(REPO_ROOT)
+        if args.extra_artifacts_dir:
+            extra_map = _discover_extra_artifacts(args.extra_artifacts_dir, hist.keys())
+            for name, paths in extra_map.items():
+                if name in hist:
+                    hist[name]['artifacts'].extend(paths)
         for name, data in sorted(hist.items()):
             _upsert_mlflow_run(
                 mlflow,
@@ -724,13 +922,60 @@ def main() -> None:
                 step_metrics=data['step_metrics'],
                 artifacts=data['artifacts'],
             )
-        print(f'Backfilled {len(hist)} historical runs into MLflow experiment "{args.experiment}".')
+        total_figs = sum(
+            len({p for p in d['artifacts'] if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS})
+            for d in hist.values()
+        )
+        print(
+            f'Backfilled {len(hist)} historical runs ({total_figs} image attachments) '
+            f'into MLflow experiment "{args.experiment}".'
+        )
+        did_work = True
 
     if args.ledger is not None:
-        n = sync_ledger(mlflow, exp_id, args.ledger.resolve())
+        n = sync_ledger(mlflow, exp_id, args.ledger.resolve(), extra_artifacts_dirs=args.extra_artifacts_dir)
         print(f'Synced {n} ledger runs from {args.ledger} into MLflow experiment "{args.experiment}".')
+        did_work = True
 
-    if not args.backfill and args.ledger is None:
+    if args.eval_json:
+        datasets_meta_path = REPO_ROOT / 'configs' / 'datasets.json'
+        datasets_meta = json.loads(datasets_meta_path.read_text()) if datasets_meta_path.is_file() else {}
+        all_cfgs = _load_configs(REPO_ROOT / 'configs' / 'experiments')
+        eval_runs: Dict[str, Dict[str, Any]] = {}
+        for jp in args.eval_json:
+            resolved = jp.expanduser().resolve()
+            if not resolved.is_file():
+                raise FileNotFoundError(f'--eval-json file not found: {resolved}')
+            _ingest_eval_json(resolved, eval_runs, all_cfgs, datasets_meta, attach_artifact=True)
+        if args.extra_artifacts_dir:
+            extra_map = _discover_extra_artifacts(args.extra_artifacts_dir, eval_runs.keys())
+            for name, paths in extra_map.items():
+                if name in eval_runs:
+                    eval_runs[name]['artifacts'].extend(paths)
+        for name, data in sorted(eval_runs.items()):
+            _upsert_mlflow_run(
+                mlflow,
+                exp_id,
+                name,
+                data['params'],
+                data['metrics'],
+                data['tags'],
+                step_metrics=data['step_metrics'],
+                artifacts=data['artifacts'],
+            )
+        print(f'Synced {len(eval_runs)} runs from {len(args.eval_json)} eval JSON(s) into "{args.experiment}".')
+        did_work = True
+
+    if args.extra_artifacts_dir and not did_work:
+        all_cfgs = _load_configs(REPO_ROOT / 'configs' / 'experiments')
+        known_names = set(all_cfgs.keys()) | set(HISTORICAL_CLI_RUNS.keys()) | {'SMIRK-FLAME'}
+        extra_map = _discover_extra_artifacts(args.extra_artifacts_dir, known_names)
+        for name, paths in sorted(extra_map.items()):
+            _upsert_mlflow_run(mlflow, exp_id, name, {}, {}, {'source': 'extra_artifacts'}, artifacts=paths)
+        print(f'Attached external artifacts to {len(extra_map)} runs in "{args.experiment}".')
+        did_work = True
+
+    if not did_work:
         parser.print_help()
 
 

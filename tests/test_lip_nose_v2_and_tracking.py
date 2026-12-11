@@ -135,6 +135,49 @@ class TestExperimentTracking(unittest.TestCase):
         self.assertIn(('celeba_ffhq_20k_v1_val_300', 'evaluation'), contexts)
         self.assertIn(('dafoe_mp4_99f', 'evaluation'), contexts)
 
+    def test_mlflow_historical_covers_all_docs_results_pngs_and_extra_artifacts(self) -> None:
+        import sync_mlflow as sm
+
+        runs = sm._collect_historical_runs(REPO_ROOT)
+        attached_pngs = {
+            p.resolve()
+            for r in runs.values()
+            for p in r['artifacts']
+            if p.suffix.lower() == '.png'
+        }
+        expected_pngs = {p.resolve() for p in (REPO_ROOT / 'docs' / 'results').rglob('*.png')}
+        self.assertEqual(expected_pngs - attached_pngs, set())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ext = Path(tmp).resolve()
+            (ext / 'oracle_ood_fit_comparison.png').write_bytes(b'png')
+            vlc = ext / 'vision_lead_checks'
+            vlc.mkdir()
+            (vlc / 'mediapipe_ceiling_audit.png').write_bytes(b'png')
+            (ext / 'stage2_hero_seed2_10ep_compare.png').write_bytes(b'png')
+            sub = ext / 'stage2_dyn_gradbal_10ep'
+            sub.mkdir()
+            (sub / 'val_epoch_0010.png').write_bytes(b'png')
+
+            found = sm._discover_extra_artifacts([ext], runs.keys())
+            self.assertIn(ext / 'oracle_ood_fit_comparison.png', found['stage2_contact_w100_lap150_10ep'])
+            self.assertIn(vlc / 'mediapipe_ceiling_audit.png', found['SMIRK-FLAME'])
+            self.assertIn(ext / 'stage2_hero_seed2_10ep_compare.png', found['stage2_hero_seed2_10ep'])
+            self.assertIn(sub / 'val_epoch_0010.png', found['stage2_dyn_gradbal_10ep'])
+
+            eval_path = ext / 'eval_new_feed.json'
+            eval_path.write_text(
+                json.dumps({
+                    'data_dir': '/tmp/feed_v1',
+                    'results': [{'label': 'stage2_dyn_gradbal_10ep', 'stage': 'selfsup', 'psnr_db': 27.09}],
+                })
+            )
+            eval_runs: dict = {}
+            touched = sm._ingest_eval_json(eval_path, eval_runs, {}, {}, attach_artifact=True)
+            self.assertEqual(touched, ['stage2_dyn_gradbal_10ep'])
+            self.assertAlmostEqual(eval_runs['stage2_dyn_gradbal_10ep']['metrics']['feed.psnr_db'], 27.09)
+            self.assertIn(eval_path, eval_runs['stage2_dyn_gradbal_10ep']['artifacts'])
+
 
 @unittest.skipUnless(HAS_TORCH, 'torch not installed in stdlib test environment')
 class TestLipNoseV2Helpers(unittest.TestCase):
