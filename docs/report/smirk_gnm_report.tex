@@ -116,11 +116,11 @@ S2-Contact100 (10 ep) & 0.9420 & 0.0480 & 0.04762 & $+0.154 \pm .069$ & 0.3545 &
 \end{table*}
 
 \subsection{Exact SMIRK (CVPR'24, Table 2) Fresh-UNet Benchmark}
-To eliminate any bias from reusing FLAME's pretrained \texttt{SmirkGenerator}, we follow SMIRK Sec.~4.2 / Table~2 verbatim: freeze each encoder, train a fresh 5-epoch UNet from the same seed on 4k FEED + 4k CelebA+FFHQ crops, and evaluate on held-out FEED and CelebA+FFHQ val ($N{=}300$ each; Table~\ref{tab:table2}). On CelebA+FFHQ, \texttt{S1-Robust} ties SMIRK-FLAME to four decimal places on blind AlexNet ($0.6664$ vs.\ $0.6664$, $+0.0000 \pm 0.0023$) and VGG ($+0.0002 \pm 0.0006$), proving GNM's topology carries zero perceptual deficit. Across both splits, \texttt{S2-Contact100-Lap150} significantly beats SMIRK-FLAME on Face L1 ($-0.00115$ FEED, $-0.00157$ CelebA), Mouth L1 ($-0.00253$ FEED, $-0.00133$ CelebA), and PSNR ($+0.085$\,dB FEED, $+0.062$\,dB CelebA), while cutting unregularized \texttt{S2-RobustSem}'s OOD VGG gap $3\times$ ($+0.0028 \to +0.0009$) and OOD blind AlexNet gap $39\%$ ($+0.0106 \to +0.0065$).
+To eliminate any bias from reusing FLAME's pretrained \texttt{SmirkGenerator}, we follow SMIRK Sec.~4.2 / Table~2 verbatim: freeze each encoder, train a fresh 5-epoch UNet from \texttt{seed=42} on 4k FEED + 4k CelebA+FFHQ crops (cosine LR $10^{-3}\!\to\!10^{-4}$, $\text{L1}+0.15\text{VGG16}$), and evaluate on held-out FEED and CelebA+FFHQ val ($N{=}300$ each; Table~\ref{tab:table2}). All four UNets converged cleanly (ep-5 train loss $0.1196$ for \texttt{S2-Contact100-Lap150} vs.\ $0.1210$ for SMIRK-FLAME). On CelebA+FFHQ, \texttt{S1-Robust} ties SMIRK-FLAME to four decimals on blind AlexNet ($0.6664$ vs.\ $0.6664$, $+0.0000 \pm 0.0023$) and VGG ($+0.0002 \pm 0.0006$), proving GNM's topology carries zero perceptual deficit. Across both splits, \texttt{S2-Contact100-Lap150} significantly beats SMIRK-FLAME on Face L1 ($-0.00115$ FEED, $-0.00157$ CelebA), Mouth L1 ($-0.00253$ FEED, $-0.00133$ CelebA), PSNR ($+0.085$\,dB FEED, $+0.062$\,dB CelebA), and FEED SSIM ($0.7838$ vs.\ $0.7799$, $+0.0040 \pm 0.0008$), while cutting \texttt{S2-RobustSem}'s OOD VGG gap $3\times$ ($+0.0028 \to +0.0009$) and OOD blind AlexNet gap $39\%$ ($+0.0106 \to +0.0065$).
 
 \begin{table}[t]
 \centering
-\caption{\textbf{Exact SMIRK Table~2 Fresh 5-Epoch UNet Protocol} ($N{=}300$, paired $\Delta \pm 95\%$ CI vs.\ SMIRK-FLAME).}
+\caption{\textbf{Exact SMIRK Table~2 Fresh 5-Epoch UNet Protocol} ($N{=}300$, paired $\Delta$ vs.\ SMIRK-FLAME).}
 \label{tab:table2}
 \scriptsize
 \setlength{\tabcolsep}{2.6pt}
@@ -128,7 +128,7 @@ To eliminate any bias from reusing FLAME's pretrained \texttt{SmirkGenerator}, w
 \toprule
 \textbf{Model (Fresh 5-ep UNet)} & \textbf{$\Delta$Face L1 $\downarrow$} & \textbf{$\Delta$VGG $\downarrow$} & \textbf{$\Delta$Mouth L1 $\downarrow$} & \textbf{$\Delta$PSNR $\uparrow$} \\
 \midrule
-\multicolumn{5}{l}{\emph{FEED Val ($N{=}300$)}} \\
+\multicolumn{5}{l}{\emph{FEED Val ($N{=}300$; FLAME ref: Face L1 0.04888, VGG 0.2940, SSIM 0.7799)}} \\
 S1-Robust & $-0.00011$ (tie) & $+0.0011$ & $-0.00029$ (tie) & $+0.106$ \\
 S2-RobustSem & $-0.00066$ & $+0.0026$ & $-0.00098$ & $\mathbf{+0.161}$ \\
 \textbf{S2-Contact100-Lap150} & $\mathbf{-0.00115}$ & $+0.0016$ & $\mathbf{-0.00253}$ & $+0.085$ \\

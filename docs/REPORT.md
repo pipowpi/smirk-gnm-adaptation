@@ -75,24 +75,25 @@ In SMIRK (Sec. 4.2), Retsinas et al. note that raw 3D vertex error is dominated 
 | **`S2-Contact100-Lap150`** | `0.9418` | `0.0491` | **`0.04749`** | `+0.123 ± 0.069` | `0.3554` | `0.9533` | **`0.04939`** | **`-0.021 ± 0.069` (tie)** | **`0.4124`** | **`0.9357`** |
 
 ### 2.2 Exact SMIRK (CVPR 2024, Table 2) Fresh 5-Epoch UNet Protocol
-Training an identical fresh 5-epoch UNet from scratch per frozen encoder (`4k FEED + 4k CelebA+FFHQ` train, evaluated on `N=300` val per split) removes FLAME-generator bias completely. On **CelebA+FFHQ val**, `S1-Robust` ties `SMIRK-FLAME` to 4 decimals on blind AlexNet (`0.6664` vs `0.6664`, `+0.0000 ± 0.0023`) and VGG (`+0.0002 ± 0.0006` tie), proving GNM's topology has zero intrinsic perceptual deficit. Across **both** splits, **`S2-Contact100-Lap150`** significantly beats `SMIRK-FLAME` on **Face L1**, **Mouth L1**, and **PSNR**, and outperforms unregularized `S2-RobustSem` on Face L1, Mouth L1, and VGG (cutting the OOD VGG delta `3×` from `+0.0028` to `+0.0009` and OOD blind AlexNet delta `39%` from `+0.0106` to `+0.0065`):
+Training an identical fresh 5-epoch UNet from scratch per frozen encoder (`seed=42`, `4,000` FEED + `4,000` CelebA+FFHQ train, cosine LR `1e-3 → 1e-4`, `L1 + 0.15·VGG16`, evaluated on `N=300` val per split) removes FLAME-generator bias completely. All four UNets converged cleanly and monotonically over 5 epochs (final ep-5 train total loss: `0.1196` for `S2-Contact100-Lap150` vs. `0.1205` `S2-RobustSem`, `0.1208` `S1-Robust`, `0.1210` `SMIRK-FLAME`). On **CelebA+FFHQ val**, `S1-Robust` ties `SMIRK-FLAME` to 4 decimals on blind AlexNet (`0.6664` vs `0.6664`, `+0.0000 ± 0.0023`) and VGG (`+0.0002 ± 0.0006` tie), proving GNM's topology has zero intrinsic perceptual deficit. Across **both** splits, **`S2-Contact100-Lap150`** significantly beats `SMIRK-FLAME` on **Face L1**, **Mouth L1**, and **PSNR** (plus **best SSIM on FEED**, `0.7838` vs `0.7799`, `+0.0040 ± 0.0008`), and outperforms unregularized `S2-RobustSem` on Face L1, Mouth L1, and VGG (cutting the OOD VGG delta `3×` from `+0.0028` to `+0.0009` and OOD blind AlexNet delta `39%` from `+0.0106` to `+0.0065`):
+
+**FEED Val ($N{=}300$, Fresh 5-ep UNet):**
+
+| Model (Fresh 5-ep UNet) | Face L1 ↓ | VGG Loss ↓ | Mouth L1 ↓ | AlexNet (blind) ↓ | PSNR (dB) ↑ | SSIM ↑ | $\Delta$Face L1 vs. FLAME | $\Delta$PSNR (dB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `SMIRK-FLAME` (baseline) | `0.04888` | **`0.2940`** | `0.05908` | **`0.5348`** | `24.65` | `0.7799` | `ref` | `ref` |
+| `S1-Robust` | `0.04876` | `0.2952` | `0.05879` | `0.5367` (tie) | `24.76` | `0.7827` | `-0.00011 ± 0.00024` (tie) | `+0.106 ± 0.041` |
+| `S2-RobustSem` | `0.04821` | `0.2966` | `0.05811` | `0.5446` | **`24.81`** | `0.7819` | `-0.00066 ± 0.00024` | **`+0.161 ± 0.047`** |
+| **`S2-Contact100-Lap150`** | **`0.04773`** | `0.2956` | **`0.05655`** | `0.5454` | `24.73` | **`0.7838`** | **`-0.00115 ± 0.00024`** | `+0.085 ± 0.049` |
 
 **CelebA+FFHQ Val ($N{=}300$, Fresh 5-ep UNet):**
 
 | Model (Fresh 5-ep UNet) | Face L1 ↓ | VGG Loss ↓ | Mouth L1 ↓ | AlexNet (blind) ↓ | PSNR (dB) ↑ | SSIM ↑ | $\Delta$Face L1 vs. FLAME | $\Delta$PSNR (dB) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `SMIRK-FLAME` (baseline) | `0.06753` | **`0.3475`** | `0.06966` | **`0.6664`** | `22.22` | `0.7389` | `ref` | `ref` |
-| `S1-Robust` | `0.06659` | `0.3478` | `0.06868` | **`0.6664`** | **`22.33`** | **`0.7396`** | `-0.00094 ± 0.00034` | `+0.111 ± 0.041` |
+| `S1-Robust` | `0.06659` | `0.3478` | `0.06868` | **`0.6664`** (tie) | **`22.33`** | **`0.7396`** | `-0.00094 ± 0.00034` | **`+0.111 ± 0.041`** |
 | `S2-RobustSem` | `0.06689` | `0.3504` | `0.06907` | `0.6770` | `22.20` | `0.7365` | `-0.00064 ± 0.00035` | `-0.017 ± 0.046` (tie) |
-| **`S2-Contact100-Lap150`** | **`0.06596`** | `0.3484` | **`0.06833`** | `0.6729` | `22.28` | `0.7364` | **`-0.00157 ± 0.00035`** | **`+0.062 ± 0.041`** |
-
-**FEED Val ($N{=}300$, Fresh 5-ep UNet, Paired $\Delta \pm 95\%$ CI vs. `SMIRK-FLAME`):**
-
-| Model (Fresh 5-ep UNet) | $\Delta$Face L1 ↓ | $\Delta$VGG Loss ↓ | $\Delta$Mouth L1 ↓ | $\Delta$AlexNet (blind) ↓ | $\Delta$PSNR (dB) ↑ |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `S1-Robust` | `-0.00011 ± 0.00024` (tie) | **`+0.0011 ± 0.0004`** | `-0.00029 ± 0.00042` (tie) | **`+0.0019 ± 0.0023` (tie)** | `+0.106 ± 0.041` |
-| `S2-RobustSem` | `-0.00066 ± 0.00024` | `+0.0026 ± 0.0005` | `-0.00098 ± 0.00059` | `+0.0097 ± 0.0024` | **`+0.161 ± 0.047`** |
-| **`S2-Contact100-Lap150`** | **`-0.00115 ± 0.00024`** | `+0.0016 ± 0.0004` | **`-0.00253 ± 0.00054`** | `+0.0105 ± 0.0026` | `+0.085 ± 0.049` |
+| **`S2-Contact100-Lap150`** | **`0.06596`** | `0.3484` | **`0.06833`** | `0.6729` | `22.28` | `0.7364` | **`-0.00157 ± 0.00035`** | `+0.062 ± 0.041` |
 
 ### 2.3 Causal Architectural Diagnostics
 
@@ -166,7 +167,7 @@ Row = Identity source ($\beta$, pose, camera, lighting); Column = Expression don
 
 ## 5. Reproducibility & Milestone Tags
 
-All experiments are versioned on `feat/gnm-encoder-training` with 45 unit tests (`python3 -m unittest discover -s tests -v`), `manifest_sha256` dataset provenance, and annotated Git milestone tags:
+All experiments are versioned on `main` / `feat/smirk-benchmark-eval` with 48 unit tests (`python3 -m unittest discover -s tests -v`), `manifest_sha256` dataset provenance, and annotated Git milestone tags:
 - `v0.1-phase1-hockey-mask` → Standalone `hockey_mask` renderer & Phase 1 fitting
 - `v0.3.0-stage1-encoder` → CelebA 5k Stage 1 warm-start
 - `v0.3.2-stage1-20k-mixed` → CelebA+FFHQ 20k Stage 1
