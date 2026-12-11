@@ -182,6 +182,25 @@ class TestLipNoseV2Helpers(unittest.TestCase):
         self.assertEqual(tuple(p_roi.shape), (1, 3, 112, 112))
         self.assertEqual(tuple(t_roi.shape), (1, 3, 112, 112))
 
+    def test_dynamic_grad_balancer_boosts_weak_group_and_damps_strong_group(self) -> None:
+        from smirk_gnm.losses import DynamicGradBalancer
+
+        x = torch.nn.Parameter(torch.ones(4))
+        balancer = DynamicGradBalancer({'photo': 0.5, 'lm': 0.25, 'geom': 0.25}, update_interval=1, ema=0.0)
+        group_losses = {
+            'photo': 0.1 * (x ** 2).sum(),
+            'lm': 1.0 * (x ** 2).sum(),
+            'geom': 10.0 * (x ** 2).sum(),
+        }
+        updated = balancer.maybe_update(group_losses, [x])
+        self.assertTrue(updated)
+        self.assertGreater(balancer.multipliers['photo'], balancer.multipliers['lm'])
+        self.assertGreater(balancer.multipliers['lm'], balancer.multipliers['geom'])
+        combined = balancer.combine(group_losses)
+        combined.backward()
+        self.assertIsNotNone(x.grad)
+        self.assertTrue(torch.isfinite(x.grad).all())
+
 
 if __name__ == '__main__':
     unittest.main()

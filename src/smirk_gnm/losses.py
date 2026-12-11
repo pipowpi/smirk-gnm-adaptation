@@ -463,3 +463,79 @@ class DINOv2SemanticLoss(nn.Module):
         with torch.no_grad():
             feat_target = self.backbone(x_target)
         return (1.0 - F.cosine_similarity(feat_pred, feat_target, dim=-1)).mean()
+
+
+class DynamicGradBalancer:
+    """EMA gradient-norm balancer across Stage 2 loss groups on ``expression_encoder``.
+
+    Periodically measures each group's exact L2 gradient norm with respect to the
+    expression encoder parameters and updates per-group scalar multipliers so each
+    group contributes its target share of the total expression gradient norm, even
+    as individual losses (such as lip contact) decay across epochs.
+    """
+
+    def __init__(
+        self,
+        target_shares: dict[str, float],
+        update_interval: int = 25,
+        ema: float = 0.85,
+        min_scale: float = 0.15,
+        max_scale: float = 8.0,
+    ) -> None:
+        total = sum(float(v) for v in target_shares.values())
+        if total <= 0.0:
+            raise ValueError('target_shares must sum to a positive value')
+        self.target_shares = {k: float(v) / total for k, v in target_shares.items()}
+        self.update_interval = max(1, int(update_interval))
+        self.ema = float(ema)
+        self.min_scale = float(min_scale)
+        self.max_scale = float(max_scale)
+        self.multipliers = {k: 1.0 for k in self.target_shares}
+        self._step = 0
+
+    def maybe_update(
+        self,
+        group_losses: dict[str, Tensor],
+        params: Sequence[Tensor],
+    ) -> bool:
+        """Update EMA multipliers every ``update_interval`` steps; return True if updated."""
+        should_update = (self._step % self.update_interval) == 0
+        self._step += 1
+        if not should_update:
+            return False
+
+        trainable = [p for p in params if p.requires_grad]
+        if not trainable:
+            return False
+
+        norms: dict[str, float] = {}
+        for name, loss in group_losses.items():
+            if name not in self.target_shares or not loss.requires_grad:
+                continue
+            grads = torch.autograd.grad(
+                loss, trainable, retain_graph=True, allow_unused=True
+            )
+            sq = sum(float(g.detach().square().sum().item()) for g in grads if g is not None)
+            norm = sq ** 0.5
+            if norm > 1e-8 and torch.isfinite(torch.tensor(norm)):
+                norms[name] = norm
+
+        if len(norms) < 2:
+            return False
+
+        ref_norm = sum(norms.values()) / len(norms)
+        for name, norm in norms.items():
+            desired = (self.target_shares[name] * len(norms)) * (ref_norm / norm)
+            desired = min(max(desired, self.min_scale), self.max_scale)
+            self.multipliers[name] = self.ema * self.multipliers[name] + (1.0 - self.ema) * desired
+        return True
+
+    def combine(self, group_losses: dict[str, Tensor]) -> Tensor:
+        """Return dynamically weighted sum of ``group_losses``."""
+        total: Optional[Tensor] = None
+        for name, loss in group_losses.items():
+            w = self.multipliers.get(name, 1.0)
+            term = float(w) * loss
+            total = term if total is None else (total + term)
+        assert total is not None
+        return total

@@ -41,6 +41,7 @@ from smirk_gnm.dataset import (
 from smirk_gnm.env import git_metadata, resolve_project_paths
 from smirk_gnm.losses import (
     DINOv2SemanticLoss,
+    DynamicGradBalancer,
     VGGPerceptualLoss,
     brow_detail_loss,
     build_midface_roi_mask_batch,
@@ -140,6 +141,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--detail-huber-beta', type=float, default=cfg.get('detail_huber_beta', 0.0), help='If > 0, use L2-calibrated Smooth-L1 (Huber) beta in NDC for Stage 2 lip/eye and scrunch detail losses (e.g. 0.02)')
     parser.add_argument('--laplacian-weight', type=float, default=cfg.get('laplacian_weight', 0.0), help='Weight for mesh-space discrete Laplacian smoothness ||L ΔV||^2 on canonical expression displacement (e.g. 500.0 or 1500.0)')
     parser.add_argument('--contact-weight', type=float, default=cfg.get('contact_weight', 0.0), help='Weight for canonical 3D cross-boundary lip/eyelid non-penetration and closed-contact Z-shear alignment (e.g. 30.0)')
+    parser.add_argument('--recon-grad-weight', type=float, default=cfg.get('recon_grad_weight', 0.5), help='Weight for Stage 2 spatial RGB gradient L1 on gnm_recon (default 0.5)')
+    parser.add_argument('--dynamic-grad-balance', action='store_true', default=cfg.get('dynamic_grad_balance', False), help='Dynamically balance 3 loss groups (photo/lm/geom) by EMA gradient norm on expression_encoder')
+    parser.add_argument('--grad-balance-interval', type=int, default=cfg.get('grad_balance_interval', 25), help='Steps between EMA gradient-norm updates when --dynamic-grad-balance is enabled')
+    parser.add_argument('--grad-balance-targets', type=float, nargs=3, default=cfg.get('grad_balance_targets', [0.45, 0.30, 0.25]), help='Target expression gradient shares for [photo, lm, geom] groups')
+    parser.add_argument('--adapt-generator-epochs', type=int, default=cfg.get('adapt_generator_epochs', 0), help='Pre-adapt SmirkGenerator on GNM clay renders with encoder frozen for N epochs, then re-freeze generator for Stage 2')
+    parser.add_argument('--adapt-generator-lr', type=float, default=cfg.get('adapt_generator_lr', 5e-5), help='Learning rate for staged GNM generator adaptation (--adapt-generator-epochs)')
     parser.add_argument('--full-dims', action='store_true', default=cfg.get('full_dims', False), help='Predict all 253/383 GNM dims instead of 170/350 facial subspace')
     parser.add_argument('--device', choices=['cuda', 'cpu'], default=cfg.get('device', 'cuda'))
     parser.add_argument('--seed', type=int, default=cfg.get('seed', 42))
@@ -266,6 +273,8 @@ def compute_batch_losses(
     laplacian_weight: float = 0.0,
     laplacian_buffers: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, float]] = None,
     contact_weight: float = 0.0,
+    recon_grad_weight: float = 0.5,
+    grad_balancer: Optional[DynamicGradBalancer] = None,
     face_scale: float = 1.0,
     mask_seed: Optional[int] = None,
     teacher_encoder: Optional[torch.nn.Module] = None,
@@ -499,23 +508,33 @@ def compute_batch_losses(
         cycled_params = encoder(cycled_image)
         cycle_loss = (cycled_params['expression'] - expr_target).square().mean()
 
-    total = (
+    photo_group = (
         1.0 * recon_l1
-        + 0.5 * recon_grad
+        + recon_grad_weight * recon_grad
         + perceptual_weight * recon_perceptual
         + semantic_weight * recon_semantic
         + roi_perceptual_weight * roi_perceptual
         + roi_semantic_weight * roi_semantic
-        + selfsup_lm_weight * lm_mse
+    )
+    lm_group = (
+        selfsup_lm_weight * lm_mse
         + selfsup_lip_weight * lip_detail
         + brow_detail_weight * brow_detail
         + scrunch_weight * scrunch
-        + cycle_weight * cycle_loss
+    )
+    geom_group = (
+        cycle_weight * cycle_loss
         + stage1_anchor_weight * anchor_loss
         + laplacian_weight * laplacian_loss
         + contact_weight * contact_loss
         + prior_loss
     )
+    if grad_balancer is not None:
+        group_losses = {'photo': photo_group, 'lm': lm_group, 'geom': geom_group}
+        grad_balancer.maybe_update(group_losses, list(encoder.expression_encoder.parameters()))
+        total = grad_balancer.combine(group_losses)
+    else:
+        total = photo_group + lm_group + geom_group
     metrics = {
         'total': float(total.item()),
         'recon_l1': float(recon_l1.item()),
@@ -740,6 +759,12 @@ def main() -> None:
         'detail_huber_beta': args.detail_huber_beta,
         'laplacian_weight': args.laplacian_weight,
         'contact_weight': args.contact_weight,
+        'recon_grad_weight': args.recon_grad_weight,
+        'dynamic_grad_balance': args.dynamic_grad_balance,
+        'grad_balance_interval': args.grad_balance_interval if args.dynamic_grad_balance else None,
+        'grad_balance_targets': list(args.grad_balance_targets) if args.dynamic_grad_balance else None,
+        'adapt_generator_epochs': args.adapt_generator_epochs,
+        'adapt_generator_lr': args.adapt_generator_lr if args.adapt_generator_epochs > 0 else None,
         'train_samples': len(train_dataset),
         'replay_samples': replay_samples,
         'val_samples': len(val_dataset),
@@ -814,6 +839,76 @@ def main() -> None:
     optimizer = torch.optim.Adam(initial_groups)
     backbones_added_to_optimizer = start_unfrozen
 
+    if args.stage == 'selfsup' and args.adapt_generator_epochs > 0:
+        print(
+            f'Pre-adapting SmirkGenerator to GNM clay renders for {args.adapt_generator_epochs} epoch(s) '
+            f'(encoder frozen, lr={args.adapt_generator_lr:g})...',
+            flush=True,
+        )
+        encoder.eval()
+        for param in encoder.parameters():
+            param.requires_grad_(False)
+        generator.train()
+        for param in generator.parameters():
+            param.requires_grad_(True)
+        gen_opt = torch.optim.Adam(generator.parameters(), lr=args.adapt_generator_lr)
+        for gen_ep in range(1, args.adapt_generator_epochs + 1):
+            g_start = time.perf_counter()
+            g_loss_sum = 0.0
+            g_steps = 0
+            for batch in train_loader:
+                images = batch['image'].to(device)
+                landmarks_px = batch['landmarks_px'].to(device)
+                with torch.no_grad():
+                    enc_params = encoder(images)
+                    gnm_in = {k: v for k, v in enc_params.items() if k != 'camera'}
+                    verts, lm3d = gnm.vertices_and_landmarks(landmark_type, **gnm_in)
+                    gnm_render = gnm_renderer(verts, enc_params['camera'], landmarks=lm3d)['rendered_img']
+                    gnm_mask = (gnm_render.abs().sum(dim=1, keepdim=True) > 0).float()
+                    masked_in = build_gnm_masked_input(
+                        images, landmarks_px, gnm_render, create_mask, masking_module, deterministic_seed=None
+                    )
+                gen_opt.zero_grad(set_to_none=True)
+                gnm_recon = generator(torch.cat([gnm_render, masked_in], dim=1))
+                g_l1 = masked_l1_loss(gnm_recon, images, gnm_mask) + 0.25 * masked_l1_loss(gnm_recon, images)
+                g_grad = masked_gradient_l1_loss(gnm_recon, images, gnm_mask)
+                g_perc = (
+                    perceptual_loss_fn(gnm_recon, images, gnm_mask)
+                    if perceptual_loss_fn is not None
+                    else images.new_zeros(())
+                )
+                g_loss = g_l1 + 0.5 * g_grad + 0.1 * g_perc
+                g_loss.backward()
+                torch.nn.utils.clip_grad_norm_(generator.parameters(), 1.0)
+                gen_opt.step()
+                g_loss_sum += float(g_loss.item())
+                g_steps += 1
+            print(
+                f'  [GenAdapt {gen_ep}/{args.adapt_generator_epochs}] loss={g_loss_sum / max(1, g_steps):.5f} '
+                f'({time.perf_counter() - g_start:.1f}s)',
+                flush=True,
+            )
+        torch.save({'generator_state_dict': generator.state_dict()}, output_dir / 'adapted_generator.pt')
+        if not args.unfreeze_generator:
+            generator.eval()
+            for param in generator.parameters():
+                param.requires_grad_(False)
+        for param in encoder.parameters():
+            param.requires_grad_(True)
+        print(f'Saved GNM-adapted SmirkGenerator to {output_dir / "adapted_generator.pt"} and re-froze generator.', flush=True)
+
+    grad_balancer: Optional[DynamicGradBalancer] = None
+    if args.stage == 'selfsup' and args.dynamic_grad_balance:
+        t_photo, t_lm, t_geom = args.grad_balance_targets
+        grad_balancer = DynamicGradBalancer(
+            {'photo': t_photo, 'lm': t_lm, 'geom': t_geom},
+            update_interval=args.grad_balance_interval,
+        )
+        print(
+            f'Enabled DynamicGradBalancer (targets photo={t_photo:.2f}, lm={t_lm:.2f}, geom={t_geom:.2f}, '
+            f'interval={args.grad_balance_interval})', flush=True,
+        )
+
     best_val_loss = float('inf')
     metrics_file = output_dir / 'metrics.jsonl'
 
@@ -883,6 +978,8 @@ def main() -> None:
                 laplacian_weight=args.laplacian_weight,
                 laplacian_buffers=laplacian_buffers,
                 contact_weight=args.contact_weight,
+                recon_grad_weight=args.recon_grad_weight,
+                grad_balancer=grad_balancer,
                 face_scale=face_scale,
                 mask_seed=None,
                 teacher_encoder=teacher_encoder,
@@ -947,6 +1044,7 @@ def main() -> None:
                     laplacian_weight=args.laplacian_weight,
                     laplacian_buffers=laplacian_buffers,
                     contact_weight=args.contact_weight,
+                    recon_grad_weight=args.recon_grad_weight,
                     face_scale=face_scale,
                     mask_seed=args.seed * 10000 + val_steps,
                     teacher_encoder=teacher_encoder,
@@ -1003,6 +1101,7 @@ def main() -> None:
                         laplacian_weight=args.laplacian_weight,
                         laplacian_buffers=laplacian_buffers,
                         contact_weight=args.contact_weight,
+                        recon_grad_weight=args.recon_grad_weight,
                         face_scale=face_scale,
                         mask_seed=args.seed * 20000 + rep_steps,
                         teacher_encoder=teacher_encoder,
@@ -1034,7 +1133,7 @@ def main() -> None:
             'val_metrics': val_avg,
             'replay_val_metrics': replay_val_avg,
         }
-        if args.unfreeze_generator:
+        if args.unfreeze_generator or args.adapt_generator_epochs > 0:
             ckpt_payload['generator_state_dict'] = generator.state_dict()
         torch.save(ckpt_payload, output_dir / 'latest.pt')
         if val_avg['total'] < best_val_loss:
