@@ -80,6 +80,37 @@ class TestExperimentTracking(unittest.TestCase):
             self.assertTrue(csv_path.is_file())
             self.assertIn('stage2_lip_nose_v2_10ep', csv_path.read_text())
 
+    def test_resolve_mlflow_home_requires_valid_existing_directory(self) -> None:
+        import os
+        import sync_mlflow as sm
+
+        prev = os.environ.pop('MLFLOW_HOME', None)
+        try:
+            with self.assertRaises(RuntimeError):
+                sm.resolve_mlflow_home()
+
+            with tempfile.TemporaryDirectory() as tmp:
+                missing = Path(tmp) / 'does_not_exist'
+                os.environ['MLFLOW_HOME'] = str(missing)
+                with self.assertRaises(FileNotFoundError):
+                    sm.resolve_mlflow_home()
+
+                file_path = Path(tmp) / 'not_a_dir.txt'
+                file_path.write_text('x')
+                os.environ['MLFLOW_HOME'] = str(file_path)
+                with self.assertRaises(NotADirectoryError):
+                    sm.resolve_mlflow_home()
+
+                valid_dir = Path(tmp) / 'mlflow_store'
+                valid_dir.mkdir()
+                os.environ['MLFLOW_HOME'] = str(valid_dir)
+                self.assertEqual(sm.resolve_mlflow_home(), valid_dir.resolve())
+        finally:
+            if prev is None:
+                os.environ.pop('MLFLOW_HOME', None)
+            else:
+                os.environ['MLFLOW_HOME'] = prev
+
 
 @unittest.skipUnless(HAS_TORCH, 'torch not installed in stdlib test environment')
 class TestLipNoseV2Helpers(unittest.TestCase):

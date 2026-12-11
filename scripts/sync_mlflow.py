@@ -1,18 +1,41 @@
 """Backfill historical SMIRK-GNM experiments and sync future runs into local MLflow.
 
+Requires the ``MLFLOW_HOME`` environment variable to point to an existing directory.
+Stores SQLite metadata in ``$MLFLOW_HOME/mlflow.db`` and artifacts in ``$MLFLOW_HOME/mlruns``.
+
 Usage (on laptop or server):
+    export MLFLOW_HOME="$HOME/mlflow_store"
     python scripts/sync_mlflow.py --backfill
     python scripts/sync_mlflow.py --ledger /path/to/outputs/experiment_runs.jsonl
-    mlflow ui --backend-store-uri sqlite:///mlflow.db --default-artifact-root ./mlruns
+    mlflow ui --backend-store-uri "sqlite:///$MLFLOW_HOME/mlflow.db" --default-artifact-root "$MLFLOW_HOME/mlruns"
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def resolve_mlflow_home() -> Path:
+    """Validate and return the ``MLFLOW_HOME`` directory; raise if unset or invalid."""
+    raw = os.environ.get('MLFLOW_HOME', '').strip()
+    if not raw:
+        raise RuntimeError(
+            'MLFLOW_HOME environment variable is not set. '
+            'Create a directory (e.g., mkdir -p ~/mlflow_store) and export MLFLOW_HOME before running.'
+        )
+    path = Path(os.path.expandvars(raw)).expanduser().resolve()
+    if not path.exists():
+        raise FileNotFoundError(
+            f'MLFLOW_HOME points to a non-existent directory: {path}. Create it first (mkdir -p).'
+        )
+    if not path.is_dir():
+        raise NotADirectoryError(f'MLFLOW_HOME must be a directory, got file: {path}')
+    return path
 
 LABEL_ALIASES: Dict[str, str] = {
     'SMIRK-FLAME (baseline)': 'SMIRK-FLAME',
@@ -244,8 +267,14 @@ def sync_ledger(mlflow: Any, experiment_id: str, ledger_path: Path) -> int:
 
 def main() -> None:
     """Backfill historical runs and/or sync experiment_runs.jsonl into local MLflow."""
+    mlflow_home = resolve_mlflow_home()
+    default_db = mlflow_home / 'mlflow.db'
+    default_artifacts = mlflow_home / 'mlruns'
+    default_artifacts.mkdir(parents=True, exist_ok=True)
+
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--tracking-uri', type=str, default=f'sqlite:///{REPO_ROOT / "mlflow.db"}')
+    parser.add_argument('--tracking-uri', type=str, default=f'sqlite:///{default_db}')
+    parser.add_argument('--artifact-root', type=Path, default=default_artifacts)
     parser.add_argument('--experiment', type=str, default='smirk-gnm')
     parser.add_argument('--backfill', action='store_true', help='Restore all historical runs from repo configs & docs/results/')
     parser.add_argument('--ledger', type=Path, default=None, help='Path to experiment_runs.jsonl to sync')
@@ -259,7 +288,7 @@ def main() -> None:
     mlflow.set_tracking_uri(args.tracking_uri)
     exp = mlflow.get_experiment_by_name(args.experiment)
     exp_id = exp.experiment_id if exp is not None else mlflow.create_experiment(
-        args.experiment, artifact_location=(REPO_ROOT / 'mlruns').as_uri()
+        args.experiment, artifact_location=args.artifact_root.resolve().as_uri()
     )
 
     if args.backfill:
