@@ -332,7 +332,8 @@ def compute_procrustes_3d_parity_mm(
         aligned_lm = float(scale) * (gnm_lm3d[idx, 17:68] @ rot.T) + trans
 
         # One-way GNM front-face -> FLAME nearest-vertex distance in mm (FLAME units are meters).
-        d_mat = torch.cdist(aligned_verts, flame_verts[idx])
+        # Avoid cdist's matrix-multiply shortcut so near-zero distances don't lose float32 precision.
+        d_mat = torch.cdist(aligned_verts, flame_verts[idx], compute_mode='donot_use_mm_for_euclid_dist')
         min_d_mm = d_mat.amin(dim=-1) * 1000.0
         mean_dists.append(float(min_d_mm.mean().item()))
         p95_dists.append(float(torch.quantile(min_d_mm, 0.95).item()))
