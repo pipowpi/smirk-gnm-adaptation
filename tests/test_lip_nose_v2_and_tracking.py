@@ -1,0 +1,137 @@
+"""Unit tests for zero-hint midface masking, zoomed midface ROI crops, and experiment tracking."""
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT / 'src'))
+sys.path.insert(0, str(REPO_ROOT / 'scripts'))
+
+from smirk_gnm.tracking import append_experiment_run, build_run_manifest, write_run_manifest
+
+try:
+    import torch
+    from smirk_gnm.dataset import build_gnm_masked_input
+    from smirk_gnm.losses import build_midface_roi_mask_batch, crop_and_resize_midface_roi
+
+    HAS_TORCH = True
+except ImportError:
+    HAS_TORCH = False
+
+
+class _DummyMaskingModule:
+    """Minimal stand-in returning the sparse point canvas directly for deterministic assertions."""
+
+    @staticmethod
+    def masking(images, hull_mask, point_canvas, k, rendered_mask=None):
+        return point_canvas
+
+
+class TestExperimentTracking(unittest.TestCase):
+    """Verify portable JSON manifest + append-only JSONL tracking and table rendering."""
+
+    def test_manifest_sanitizes_paths_and_renders_table(self) -> None:
+        import render_experiment_table as ret
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / 'outputs' / 'stage2_lip_nose_v2_10ep'
+            data_root = root / 'data'
+            known = {'DATA_ROOT': data_root, 'OUTPUT_ROOT': root / 'outputs'}
+
+            manifest = build_run_manifest(
+                run_name='stage2_lip_nose_v2_10ep',
+                stage='selfsup',
+                git_info={'commit': 'abcdef1234567', 'dirty': False},
+                manifest_sha256='deadbeef',
+                hyperparameters={
+                    'contact_weight': 100.0,
+                    'laplacian_weight': 40.0,
+                    'zero_hint_midface': True,
+                    'roi_perceptual_weight': 0.08,
+                    'roi_semantic_weight': 0.12,
+                },
+                parameter_class={'active_dims': '170 id + 350 expr + 6 pose/cam'},
+                targets=['real_RGB_input_photo'],
+                dataset_info={'primary': data_root / 'processed' / 'feed_v1'},
+                status='completed',
+                best_epoch=9,
+                best_val_metrics={'total': 0.08812, 'recon_l1': 0.04410, 'lm_mse': 0.00135},
+                known_roots=known,
+            )
+            mpath = write_run_manifest(out_dir, manifest)
+            self.assertTrue(mpath.is_file())
+            self.assertEqual(manifest['dataset']['primary'], '$DATA_ROOT/processed/feed_v1')
+
+            ledger = append_experiment_run(root / 'outputs', manifest)
+            runs = ret.load_runs(ledger)
+            self.assertEqual(len(runs), 1)
+            md = ret.format_markdown_table(runs)
+            self.assertIn('stage2_lip_nose_v2_10ep', md)
+            self.assertIn('100 / 40', md)
+            self.assertIn('yes (0.08/0.12)', md)
+
+            csv_path = root / 'summary.csv'
+            ret.write_csv(runs, csv_path)
+            self.assertTrue(csv_path.is_file())
+            self.assertIn('stage2_lip_nose_v2_10ep', csv_path.read_text())
+
+
+@unittest.skipUnless(HAS_TORCH, 'torch not installed in stdlib test environment')
+class TestLipNoseV2Helpers(unittest.TestCase):
+    """Verify zero-hint midface masking and differentiable zoomed midface ROI cropping."""
+
+    def test_exclude_hint_mask_suppresses_sparse_hints_in_roi_only(self) -> None:
+        images = torch.ones((2, 3, 64, 64))
+        rendered = torch.ones((2, 3, 64, 64))
+        landmarks_px = torch.zeros((2, 68, 2))
+        exclude = torch.zeros((2, 1, 64, 64))
+        exclude[:, :, 20:44, 20:44] = 1.0
+
+        def _full_mask(lm, hw):
+            return torch.ones(hw).numpy()
+
+        out = build_gnm_masked_input(
+            images,
+            landmarks_px,
+            rendered,
+            _full_mask,
+            _DummyMaskingModule,
+            sparse_point_ratio=0.5,
+            deterministic_seed=42,
+            exclude_hint_mask=exclude,
+        )
+        self.assertEqual(float(out[:, :, 20:44, 20:44].abs().sum().item()), 0.0)
+        self.assertGreater(float(out[:, :, :15, :15].abs().sum().item()), 0.0)
+
+    def test_crop_and_resize_midface_roi_shape_and_grad(self) -> None:
+        pred = torch.rand((2, 3, 224, 224), requires_grad=True)
+        target = torch.rand((2, 3, 224, 224))
+        ndc = torch.zeros((2, 68, 2))
+        ndc[:, 27:36, :] = 0.0
+        ndc[:, 48:68, 1] = 0.25
+
+        p_roi, t_roi = crop_and_resize_midface_roi(pred, target, ndc, out_size=112)
+        self.assertEqual(tuple(p_roi.shape), (2, 3, 112, 112))
+        self.assertEqual(tuple(t_roi.shape), (2, 3, 112, 112))
+        loss = (p_roi - t_roi).abs().mean()
+        loss.backward()
+        self.assertIsNotNone(pred.grad)
+        self.assertGreater(float(pred.grad.abs().sum().item()), 0.0)
+
+    def test_crop_and_resize_midface_roi_degenerate_box_fallback(self) -> None:
+        pred = torch.rand((1, 3, 224, 224))
+        target = torch.rand((1, 3, 224, 224))
+        # All landmarks outside image bounds -> triggers safe center fallback.
+        ndc = torch.full((1, 68, 2), 5.0)
+        p_roi, t_roi = crop_and_resize_midface_roi(pred, target, ndc, out_size=112)
+        self.assertEqual(tuple(p_roi.shape), (1, 3, 112, 112))
+        self.assertEqual(tuple(t_roi.shape), (1, 3, 112, 112))
+
+
+if __name__ == '__main__':
+    unittest.main()

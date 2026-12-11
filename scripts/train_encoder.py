@@ -47,6 +47,7 @@ from smirk_gnm.losses import (
     build_mouth_roi_mask_batch,
     build_uniform_laplacian_edges,
     contact_geometry_loss,
+    crop_and_resize_midface_roi,
     default_landmark_weights,
     gnm_parameter_prior,
     inner_face_landmark_weights,
@@ -66,6 +67,7 @@ from smirk_gnm.runtime import (
     load_torch_checkpoint,
     preload_gnm_landmarks_on_device,
 )
+from smirk_gnm.tracking import append_experiment_run, build_run_manifest, write_run_manifest
 
 
 def parse_args() -> argparse.Namespace:
@@ -121,6 +123,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--robust-augment', action='store_true', default=cfg.get('robust_augment', False), help='Enable exact 2x3 affine jitter plus encoder-input-only forehead/patch occlusion and blur on train split')
     parser.add_argument('--perceptual-weight', type=float, default=default_perceptual, help='Weight for frozen VGG16 perceptual loss on gnm_recon (Stage 2 default 0.15)')
     parser.add_argument('--semantic-weight', type=float, default=cfg.get('semantic_weight', 0.0), help='Weight for frozen Apache-2.0 DINOv2 semantic cosine loss on gnm_recon')
+    parser.add_argument('--roi-perceptual-weight', type=float, default=cfg.get('roi_perceptual_weight', 0.0), help='Weight for zoomed nose+mouth midface ROI VGG16 perceptual loss')
+    parser.add_argument('--roi-semantic-weight', type=float, default=cfg.get('roi_semantic_weight', 0.0), help='Weight for zoomed nose+mouth midface ROI DINOv2 semantic loss')
+    parser.add_argument('--roi-crop-size', type=int, default=cfg.get('roi_crop_size', 112), help='Upsampled size for zoomed midface ROI losses (multiple of 14 for DINOv2, default 112)')
+    parser.add_argument('--zero-hint-midface', action='store_true', default=cfg.get('zero_hint_midface', False), help='Suppress sparse RGB hint pixels inside nose+mouth midface ROI during training')
     parser.add_argument('--selfsup-lm-weight', type=float, default=cfg.get('selfsup_lm_weight', 2.0), help='Weight for MediaPipe inner-face 2D landmark MSE in Stage 2')
     parser.add_argument('--selfsup-lip-weight', type=float, default=cfg.get('selfsup_lip_weight', 3.0), help='Weight for MediaPipe lip/eye detail loss in Stage 2')
     parser.add_argument('--brow-detail-weight', type=float, default=cfg.get('brow_detail_weight', 0.0), help='Weight for translation-invariant brow furrow/tilt detail loss')
@@ -241,6 +247,10 @@ def compute_batch_losses(
     perceptual_weight: float = 0.0,
     semantic_loss_fn: Optional[torch.nn.Module] = None,
     semantic_weight: float = 0.0,
+    roi_perceptual_weight: float = 0.0,
+    roi_semantic_weight: float = 0.0,
+    roi_crop_size: int = 112,
+    zero_hint_midface: bool = False,
     selfsup_lm_weight: float = 2.0,
     selfsup_lip_weight: float = 3.0,
     brow_detail_weight: float = 0.0,
@@ -268,6 +278,7 @@ def compute_batch_losses(
     encoder_images = batch.get('encoder_image', batch['image']).to(device)
     landmarks_px = batch['landmarks_px'].to(device)
     landmarks_68_px = batch['landmarks_68_px'].to(device)
+    mp_lm_ndc_all = pixels_to_ndc(landmarks_68_px)
 
     params = encoder(encoder_images)
     gnm_inputs = {key: val for key, val in params.items() if key != 'camera'}
@@ -276,6 +287,11 @@ def compute_batch_losses(
     gnm_render = gnm_out['rendered_img']
     gnm_lm_ndc = gnm_out['landmarks']
 
+    exclude_hint_mask = (
+        build_midface_roi_mask_batch(mp_lm_ndc_all)
+        if (zero_hint_midface and mask_seed is None)
+        else None
+    )
     masked_input = build_gnm_masked_input(
         images,
         landmarks_px,
@@ -283,6 +299,7 @@ def compute_batch_losses(
         create_mask_fn,
         masking_module,
         deterministic_seed=mask_seed,
+        exclude_hint_mask=exclude_hint_mask,
     )
     gnm_recon = generator(torch.cat([gnm_render, masked_input], dim=1))
     gnm_mask = (gnm_render.detach().abs().sum(dim=1, keepdim=True) > 0).float()
@@ -336,6 +353,18 @@ def compute_batch_losses(
         if (semantic_loss_fn is not None and semantic_weight > 0.0)
         else images.new_zeros(())
     )
+    roi_perceptual = images.new_zeros(())
+    roi_semantic = images.new_zeros(())
+    if (roi_perceptual_weight > 0.0 and perceptual_loss_fn is not None) or (
+        roi_semantic_weight > 0.0 and semantic_loss_fn is not None
+    ):
+        pred_roi, target_roi = crop_and_resize_midface_roi(
+            gnm_recon, images, mp_lm_ndc_all, out_size=roi_crop_size
+        )
+        if roi_perceptual_weight > 0.0 and perceptual_loss_fn is not None:
+            roi_perceptual = perceptual_loss_fn(pred_roi, target_roi)
+        if roi_semantic_weight > 0.0 and semantic_loss_fn is not None:
+            roi_semantic = semantic_loss_fn(pred_roi, target_roi)
 
     visuals: Dict[str, torch.Tensor] = {
         'images': images,
@@ -475,6 +504,8 @@ def compute_batch_losses(
         + 0.5 * recon_grad
         + perceptual_weight * recon_perceptual
         + semantic_weight * recon_semantic
+        + roi_perceptual_weight * roi_perceptual
+        + roi_semantic_weight * roi_semantic
         + selfsup_lm_weight * lm_mse
         + selfsup_lip_weight * lip_detail
         + brow_detail_weight * brow_detail
@@ -491,6 +522,8 @@ def compute_batch_losses(
         'recon_grad': float(recon_grad.item()),
         'perceptual': float(recon_perceptual.item()),
         'semantic': float(recon_semantic.item()),
+        'roi_perceptual': float(roi_perceptual.item()),
+        'roi_semantic': float(roi_semantic.item()),
         'lm_mse': float(lm_mse.item()),
         'lip_detail': float(lip_detail.item()),
         'brow_detail': float(brow_detail.item()),
@@ -565,11 +598,11 @@ def main() -> None:
     generator = load_frozen_smirk_generator(smirk_ckpt, device)
 
     perceptual_loss_fn: Optional[torch.nn.Module] = None
-    if args.perceptual_weight > 0.0:
+    if args.perceptual_weight > 0.0 or args.roi_perceptual_weight > 0.0:
         perceptual_loss_fn = VGGPerceptualLoss().to(device).eval()
 
     semantic_loss_fn: Optional[torch.nn.Module] = None
-    if args.semantic_weight > 0.0:
+    if args.semantic_weight > 0.0 or args.roi_semantic_weight > 0.0:
         semantic_loss_fn = DINOv2SemanticLoss().to(device).eval()
 
     if args.resume is not None:
@@ -690,6 +723,10 @@ def main() -> None:
         'robust_augment': args.robust_augment,
         'perceptual_weight': args.perceptual_weight,
         'semantic_weight': args.semantic_weight,
+        'roi_perceptual_weight': args.roi_perceptual_weight,
+        'roi_semantic_weight': args.roi_semantic_weight,
+        'roi_crop_size': args.roi_crop_size,
+        'zero_hint_midface': args.zero_hint_midface,
         'selfsup_lm_weight': args.selfsup_lm_weight,
         'selfsup_lip_weight': args.selfsup_lip_weight,
         'brow_detail_weight': args.brow_detail_weight,
@@ -709,6 +746,56 @@ def main() -> None:
         'device': str(device),
     }
     (output_dir / 'config.json').write_text(json.dumps(config, indent=2) + '\n')
+
+    defaults_paths = resolve_project_paths()
+    known_roots = {
+        'DATA_ROOT': defaults_paths['data_root'],
+        'OUTPUT_ROOT': defaults_paths['output_root'],
+        'REPO_ROOT': REPO_ROOT,
+    }
+    parameter_class = {
+        'architecture': 'GNMEncoder (3x MobileNetV3-Large) + Apache-2.0 GNM (hockey_mask, 8870 tris)',
+        'restrict_facial_dims': not args.full_dims,
+        'active_dims': '170 facial id + 350 regional expr + 6 pose/cam' if not args.full_dims else '253 id + 383 expr + 6 pose/cam',
+        'freeze_shape': args.freeze_shape,
+        'freeze_expression_backbone': args.freeze_expression_backbone,
+        'unfreeze_generator': args.unfreeze_generator,
+    }
+    targets_list = (
+        ['frozen_SMIRK_FLAME_render', 'FLAME_68_landmarks', 'real_RGB_recon']
+        if args.stage == 'teacher'
+        else [
+            'real_RGB_input_photo (L1/Grad/VGG16/DINOv2/MidfaceROI)',
+            'MediaPipe_2D_inner_face_landmarks',
+            'Stage1_identity_camera_anchor',
+            'canonical_3D_GNM_contact_and_laplacian',
+        ]
+    )
+    dataset_info = {
+        'primary': args.data_dir.resolve(),
+        'replay': replay_dir,
+        'train_samples': len(train_dataset),
+        'replay_samples': replay_samples,
+        'val_samples': len(val_dataset),
+    }
+    best_epoch_num: Optional[int] = None
+    best_val_snapshot: Optional[Dict[str, float]] = None
+    best_replay_snapshot: Optional[Dict[str, float]] = None
+    write_run_manifest(
+        output_dir,
+        build_run_manifest(
+            run_name=output_dir.name,
+            stage=args.stage,
+            git_info=config['git'],
+            manifest_sha256=manifest_sha256,
+            hyperparameters=config,
+            parameter_class=parameter_class,
+            targets=targets_list,
+            dataset_info=dataset_info,
+            status='running',
+            known_roots=known_roots,
+        ),
+    )
 
     # Create a single persistent Adam optimizer so head moments are preserved when backbones unfreeze.
     start_unfrozen = args.freeze_backbone_epochs <= 0
@@ -777,6 +864,10 @@ def main() -> None:
                 perceptual_weight=args.perceptual_weight,
                 semantic_loss_fn=semantic_loss_fn,
                 semantic_weight=args.semantic_weight,
+                roi_perceptual_weight=args.roi_perceptual_weight,
+                roi_semantic_weight=args.roi_semantic_weight,
+                roi_crop_size=args.roi_crop_size,
+                zero_hint_midface=args.zero_hint_midface,
                 selfsup_lm_weight=args.selfsup_lm_weight,
                 selfsup_lip_weight=args.selfsup_lip_weight,
                 brow_detail_weight=args.brow_detail_weight,
@@ -837,6 +928,10 @@ def main() -> None:
                     perceptual_weight=args.perceptual_weight,
                     semantic_loss_fn=semantic_loss_fn,
                     semantic_weight=args.semantic_weight,
+                    roi_perceptual_weight=args.roi_perceptual_weight,
+                    roi_semantic_weight=args.roi_semantic_weight,
+                    roi_crop_size=args.roi_crop_size,
+                    zero_hint_midface=False,
                     selfsup_lm_weight=args.selfsup_lm_weight,
                     selfsup_lip_weight=args.selfsup_lip_weight,
                     brow_detail_weight=args.brow_detail_weight,
@@ -889,6 +984,10 @@ def main() -> None:
                         perceptual_weight=args.perceptual_weight,
                         semantic_loss_fn=semantic_loss_fn,
                         semantic_weight=args.semantic_weight,
+                        roi_perceptual_weight=args.roi_perceptual_weight,
+                        roi_semantic_weight=args.roi_semantic_weight,
+                        roi_crop_size=args.roi_crop_size,
+                        zero_hint_midface=False,
                         selfsup_lm_weight=args.selfsup_lm_weight,
                         selfsup_lip_weight=args.selfsup_lip_weight,
                         brow_detail_weight=args.brow_detail_weight,
@@ -940,6 +1039,9 @@ def main() -> None:
         torch.save(ckpt_payload, output_dir / 'latest.pt')
         if val_avg['total'] < best_val_loss:
             best_val_loss = val_avg['total']
+            best_epoch_num = epoch
+            best_val_snapshot = dict(val_avg)
+            best_replay_snapshot = dict(replay_val_avg) if replay_val_avg is not None else None
             torch.save(ckpt_payload, output_dir / 'best.pt')
 
         record: Dict[str, Any] = {
@@ -961,6 +1063,8 @@ def main() -> None:
                 f' val_brow={val_avg["brow_detail"]:.5f} val_scr={val_avg["scrunch"]:.5f}'
                 f' val_cyc={val_avg["cycle"]:.5f} val_perc={val_avg["perceptual"]:.4f}'
                 f' val_sem={val_avg["semantic"]:.4f} val_anc={val_avg["anchor"]:.5f}'
+                + (f' val_roip={val_avg["roi_perceptual"]:.4f}' if args.roi_perceptual_weight > 0.0 else '')
+                + (f' val_rois={val_avg["roi_semantic"]:.4f}' if args.roi_semantic_weight > 0.0 else '')
                 + (f' val_lap={val_avg["laplacian"]:.2e}' if args.laplacian_weight > 0.0 else '')
                 + (f' val_cnt={val_avg["contact"]:.2e}' if args.contact_weight > 0.0 else '')
             )
@@ -978,6 +1082,31 @@ def main() -> None:
             f'({record["seconds"]:.1f}s)',
             flush=True,
         )
+
+    final_manifest = build_run_manifest(
+        run_name=output_dir.name,
+        stage=args.stage,
+        git_info=config['git'],
+        manifest_sha256=manifest_sha256,
+        hyperparameters=config,
+        parameter_class=parameter_class,
+        targets=targets_list,
+        dataset_info=dataset_info,
+        status='completed',
+        best_epoch=best_epoch_num,
+        best_val_metrics=best_val_snapshot,
+        best_replay_metrics=best_replay_snapshot,
+        artifacts=[
+            f'{output_dir.name}/best.pt',
+            f'{output_dir.name}/latest.pt',
+            f'{output_dir.name}/metrics.jsonl',
+            f'{output_dir.name}/val_epoch_{args.epochs:04d}.png',
+        ],
+        known_roots=known_roots,
+    )
+    write_run_manifest(output_dir, final_manifest)
+    ledger_path = append_experiment_run(output_dir.parent, final_manifest)
+    print(f'Logged completed run manifest to {ledger_path}', flush=True)
 
 
 if __name__ == '__main__':

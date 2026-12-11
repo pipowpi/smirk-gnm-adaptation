@@ -189,6 +189,57 @@ def build_midface_roi_mask_batch(
     return roi
 
 
+def crop_and_resize_midface_roi(
+    pred: Tensor,
+    target: Tensor,
+    target_ndc: Tensor,
+    out_size: int = 112,
+    pad_x: int = 18,
+    pad_top: int = 10,
+    pad_bottom: int = 16,
+) -> tuple[Tensor, Tensor]:
+    """Differentiably crop & upsample the nose+mouth midface ROI to ``(B, 3, out_size, out_size)``.
+
+    Boosts effective VGG16 and DINOv2 (patch14) spatial resolution over the lips,
+    nostrils, and nasolabial folds by ~10x (from ~2x3 patches to 8x8 patches at
+    ``out_size=112``) with zero inference overhead.
+    """
+    batch_size, _, height, width = pred.shape
+    pred_crops = []
+    target_crops = []
+    with torch.no_grad():
+        midface_pts = torch.cat([target_ndc[:, 27:36], target_ndc[:, 48:68]], dim=1)
+        midface_px = (midface_pts + 1.0) * (width / 2.0)
+        boxes = []
+        for idx in range(batch_size):
+            pts = midface_px[idx]
+            x0 = max(0, int(pts[:, 0].min().item()) - pad_x)
+            x1 = min(width, int(pts[:, 0].max().item()) + pad_x)
+            y0 = max(0, int(pts[:, 1].min().item()) - pad_top)
+            y1 = min(height, int(pts[:, 1].max().item()) + pad_bottom)
+            if (x1 - x0) < 8 or (y1 - y0) < 8:
+                x0, x1 = width // 4, (3 * width) // 4
+                y0, y1 = height // 4, (3 * height) // 4
+            boxes.append((x0, y0, x1, y1))
+
+    for idx, (x0, y0, x1, y1) in enumerate(boxes):
+        p_crop = F.interpolate(
+            pred[idx:idx + 1, :, y0:y1, x0:x1],
+            size=(out_size, out_size),
+            mode='bilinear',
+            align_corners=False,
+        )
+        t_crop = F.interpolate(
+            target[idx:idx + 1, :, y0:y1, x0:x1],
+            size=(out_size, out_size),
+            mode='bilinear',
+            align_corners=False,
+        )
+        pred_crops.append(p_crop)
+        target_crops.append(t_crop)
+    return torch.cat(pred_crops, dim=0), torch.cat(target_crops, dim=0)
+
+
 def silhouette_overshoot_loss(pred_render: Tensor, target_mask: Tensor) -> Tensor:
     """Penalize rendered GNM pixels extending outside the target face silhouette.
 
