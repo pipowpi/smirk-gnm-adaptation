@@ -326,6 +326,7 @@ def mesh_laplacian_delta_loss(
     dst_idx: Tensor,
     inv_deg: Tensor,
     scale: float = 1.0,
+    vertex_weights: Optional[Tensor] = None,
 ) -> Tensor:
     """Frequency-selective discrete Laplacian smoothness on canonical expression displacement ``ΔV``.
 
@@ -333,6 +334,8 @@ def mesh_laplacian_delta_loss(
     corrugations) without shrinking low-frequency expression amplitudes (jaw, smile,
     brow furrow). ``delta_verts`` has shape ``(B, V, 3)``; dividing by ``scale``
     (neutral front-face XY span) makes the penalty dimensionless and unit-invariant.
+    Optional ``vertex_weights`` ``(V,)`` boosts smoothness selectively on specific
+    regions (e.g. ``upper_lip_region`` + ``lower_lip_region``).
     """
     if scale <= 0.0:
         raise ValueError(f'scale must be positive, got {scale}')
@@ -341,9 +344,11 @@ def mesh_laplacian_delta_loss(
     neighbor_sum.index_add_(1, src_idx, norm_delta[:, dst_idx])
     lap = norm_delta - neighbor_sum * inv_deg.view(1, -1, 1)
     active = (inv_deg > 0).to(norm_delta.dtype).view(1, -1, 1)
-    lap = lap * active
+    lap_sq = (lap * active).square().sum(dim=-1)
+    if vertex_weights is not None:
+        lap_sq = lap_sq * vertex_weights.to(norm_delta.dtype).view(1, -1)
     denom = active.sum().clamp_min(1.0) * norm_delta.shape[0]
-    return lap.square().sum() / denom
+    return lap_sq.sum() / denom
 
 
 def contact_geometry_loss(

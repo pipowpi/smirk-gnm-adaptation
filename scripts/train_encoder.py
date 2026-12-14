@@ -40,6 +40,7 @@ from smirk_gnm.dataset import (
 )
 from smirk_gnm.clay_adapter import ClayAdapter
 from smirk_gnm.env import git_metadata, resolve_project_paths
+from smirk_gnm.geometry import get_vertex_group_tensor
 from smirk_gnm.losses import (
     DINOv2SemanticLoss,
     DynamicGradBalancer,
@@ -162,7 +163,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--expr-prior-weight', type=float, default=cfg.get('expr_prior_weight', 3e-5), help='Gaussian L2 prior weight on GNM expression coefficients (default 3e-5; raise to ~5e-3 to regularize 350-dim Stage 2)')
     parser.add_argument('--detail-huber-beta', type=float, default=cfg.get('detail_huber_beta', 0.0), help='If > 0, use L2-calibrated Smooth-L1 (Huber) beta in NDC for Stage 2 lip/eye and scrunch detail losses (e.g. 0.02)')
     parser.add_argument('--laplacian-weight', type=float, default=cfg.get('laplacian_weight', 0.0), help='Weight for mesh-space discrete Laplacian smoothness ||L ΔV||^2 on canonical expression displacement (e.g. 500.0 or 1500.0)')
+    parser.add_argument('--lip-laplacian-boost', type=float, default=cfg.get('lip_laplacian_boost', 1.0), help='Multiplier boosting canonical Laplacian smoothness selectively on GNM upper_lip_region + lower_lip_region (default 1.0 = uniform; e.g. 8.0)')
     parser.add_argument('--contact-weight', type=float, default=cfg.get('contact_weight', 0.0), help='Weight for canonical 3D cross-boundary lip/eyelid non-penetration and closed-contact Z-shear alignment (e.g. 30.0)')
+    parser.add_argument('--contact-z-gate-tau', type=float, default=cfg.get('contact_z_gate_tau', 0.03), help='Z-shear close-gate decay scale tau for contact_geometry_loss (default 0.03; e.g. 0.015 for sharper open-mouth release)')
     parser.add_argument('--recon-grad-weight', type=float, default=cfg.get('recon_grad_weight', 0.5), help='Weight for Stage 2 spatial RGB gradient L1 on gnm_recon (default 0.5)')
     parser.add_argument('--dynamic-grad-balance', action='store_true', default=cfg.get('dynamic_grad_balance', False), help='Dynamically balance 3 loss groups (photo/lm/geom) by EMA gradient norm on expression_encoder')
     parser.add_argument('--grad-balance-interval', type=int, default=cfg.get('grad_balance_interval', 25), help='Steps between EMA gradient-norm updates when --dynamic-grad-balance is enabled')
@@ -293,8 +296,9 @@ def compute_batch_losses(
     expr_prior_weight: float = 3e-5,
     detail_huber_beta: float = 0.0,
     laplacian_weight: float = 0.0,
-    laplacian_buffers: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, float]] = None,
+    laplacian_buffers: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, float, Optional[torch.Tensor]]] = None,
     contact_weight: float = 0.0,
+    contact_z_gate_tau: float = 0.03,
     recon_grad_weight: float = 0.5,
     grad_balancer: Optional[DynamicGradBalancer] = None,
     face_scale: float = 1.0,
@@ -377,13 +381,15 @@ def compute_batch_losses(
                 translation=zero_trans,
             )
         if laplacian_weight > 0.0 and laplacian_buffers is not None:
-            lap_src, lap_dst, lap_inv_deg, lap_scale = laplacian_buffers
+            lap_src, lap_dst, lap_inv_deg, lap_scale, lap_v_weights = laplacian_buffers
             delta_v = (verts_expr_canon - verts_neut_canon)[:, gnm_renderer.vertex_ids]
             laplacian_loss = mesh_laplacian_delta_loss(
-                delta_v, lap_src, lap_dst, lap_inv_deg, scale=lap_scale
+                delta_v, lap_src, lap_dst, lap_inv_deg, scale=lap_scale, vertex_weights=lap_v_weights
             )
         if contact_weight > 0.0:
-            contact_loss = contact_geometry_loss(lm_expr_canon, lm_neut_canon, scale=face_scale)
+            contact_loss = contact_geometry_loss(
+                lm_expr_canon, lm_neut_canon, scale=face_scale, z_gate_tau=contact_z_gate_tau
+            )
     recon_l1 = masked_l1_loss(gnm_recon, images, gnm_mask) + 0.25 * masked_l1_loss(gnm_recon, images)
     recon_grad = masked_gradient_l1_loss(gnm_recon, images, gnm_mask)
     recon_perceptual = (
@@ -679,12 +685,27 @@ def main() -> None:
     initial_camera = compute_neutral_camera(gnm, gnm_renderer.vertex_ids)
     neutral_face = gnm.template_vertex_positions.detach()[gnm_renderer.vertex_ids]
     face_scale = float((neutral_face.amax(dim=0) - neutral_face.amin(dim=0))[:2].max().item())
-    laplacian_buffers: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, float]] = None
+    laplacian_buffers: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, float, Optional[torch.Tensor]]] = None
     if args.laplacian_weight > 0.0:
         lap_src, lap_dst, lap_inv_deg = build_uniform_laplacian_edges(
             gnm_renderer.faces, num_vertices=int(gnm_renderer.vertex_ids.numel())
         )
-        laplacian_buffers = (lap_src, lap_dst, lap_inv_deg, face_scale)
+        lap_v_weights: Optional[torch.Tensor] = None
+        if args.lip_laplacian_boost > 1.0:
+            upper_lip = get_vertex_group_tensor(gnm, 'upper_lip_region').to(device) > 0.5
+            lower_lip = get_vertex_group_tensor(gnm, 'lower_lip_region').to(device) > 0.5
+            lip_mask_hm = (upper_lip | lower_lip)[gnm_renderer.vertex_ids]
+            lap_v_weights = torch.where(
+                lip_mask_hm,
+                torch.full_like(lap_inv_deg, float(args.lip_laplacian_boost)),
+                torch.ones_like(lap_inv_deg),
+            )
+            print(
+                f'Enabled lip-weighted Laplacian boost ({args.lip_laplacian_boost:g}x on '
+                f'{int(lip_mask_hm.sum().item())}/{int(lip_mask_hm.numel())} hockey_mask lip vertices)',
+                flush=True,
+            )
+        laplacian_buffers = (lap_src, lap_dst, lap_inv_deg, face_scale, lap_v_weights)
 
     encoder = GNMEncoder(
         gnm, initial_camera, restrict_facial_dims=not args.full_dims
@@ -903,7 +924,9 @@ def main() -> None:
         'expr_prior_weight': args.expr_prior_weight,
         'detail_huber_beta': args.detail_huber_beta,
         'laplacian_weight': args.laplacian_weight,
+        'lip_laplacian_boost': args.lip_laplacian_boost,
         'contact_weight': args.contact_weight,
+        'contact_z_gate_tau': args.contact_z_gate_tau,
         'recon_grad_weight': args.recon_grad_weight,
         'dynamic_grad_balance': args.dynamic_grad_balance,
         'grad_balance_interval': args.grad_balance_interval if args.dynamic_grad_balance else None,
@@ -1148,6 +1171,7 @@ def main() -> None:
                 laplacian_weight=args.laplacian_weight,
                 laplacian_buffers=laplacian_buffers,
                 contact_weight=args.contact_weight,
+                contact_z_gate_tau=args.contact_z_gate_tau,
                 recon_grad_weight=args.recon_grad_weight,
                 grad_balancer=grad_balancer,
                 face_scale=face_scale,
@@ -1241,6 +1265,7 @@ def main() -> None:
                     laplacian_weight=args.laplacian_weight,
                     laplacian_buffers=laplacian_buffers,
                     contact_weight=args.contact_weight,
+                    contact_z_gate_tau=args.contact_z_gate_tau,
                     recon_grad_weight=args.recon_grad_weight,
                     face_scale=face_scale,
                     mask_seed=args.seed * 10000 + val_steps,
@@ -1304,6 +1329,7 @@ def main() -> None:
                         laplacian_weight=args.laplacian_weight,
                         laplacian_buffers=laplacian_buffers,
                         contact_weight=args.contact_weight,
+                        contact_z_gate_tau=args.contact_z_gate_tau,
                         recon_grad_weight=args.recon_grad_weight,
                         face_scale=face_scale,
                         mask_seed=args.seed * 20000 + rep_steps,
