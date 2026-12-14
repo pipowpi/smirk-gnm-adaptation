@@ -38,10 +38,13 @@ from smirk_gnm.dataset import (
     build_gnm_transferred_masked_input,
     pixels_to_ndc,
 )
+from smirk_gnm.clay_adapter import ClayAdapter
 from smirk_gnm.env import git_metadata, resolve_project_paths
 from smirk_gnm.losses import (
     DINOv2SemanticLoss,
     DynamicGradBalancer,
+    PatchGANDiscriminator,
+    Sapiens2FeatureLoss,
     VGGPerceptualLoss,
     brow_detail_loss,
     build_midface_roi_mask_batch,
@@ -50,6 +53,8 @@ from smirk_gnm.losses import (
     contact_geometry_loss,
     crop_and_resize_midface_roi,
     default_landmark_weights,
+    freeze_norm_layers,
+    generator_weight_anchor_loss,
     gnm_parameter_prior,
     inner_face_landmark_weights,
     landmark_reprojection_mse,
@@ -58,6 +63,8 @@ from smirk_gnm.losses import (
     masked_l1_loss,
     mesh_laplacian_delta_loss,
     nose_mouth_scrunch_loss,
+    patchgan_discriminator_loss,
+    patchgan_generator_loss,
     silhouette_overshoot_loss,
 )
 from smirk_gnm.runtime import (
@@ -110,6 +117,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--allow-scratch-selfsup', action='store_true', default=cfg.get('allow_scratch_selfsup', False), help='Allow Stage 2 (--stage selfsup) without --resume for zero-FLAME-ever scratch ablation')
     parser.add_argument('--unfreeze-generator', action='store_true', default=cfg.get('unfreeze_generator', False), help='Jointly fine-tune SmirkGenerator alongside GNMEncoder (saves generator_state_dict in checkpoint)')
     parser.add_argument('--generator-lr', type=float, default=cfg.get('generator_lr', 1e-5), help='Learning rate for SmirkGenerator when --unfreeze-generator is enabled')
+    parser.add_argument('--freeze-generator-norms', action='store_true', default=cfg.get('freeze_generator_norms', False), help='Freeze BatchNorm/InstanceNorm running stats inside SmirkGenerator when fine-tuning')
+    parser.add_argument('--generator-anchor-weight', type=float, default=cfg.get('generator_anchor_weight', 0.0), help='L2 weight anchor keeping unfrozen SmirkGenerator near pretrained SMIRK weights')
+    parser.add_argument('--use-clay-adapter', action='store_true', default=cfg.get('use_clay_adapter', False), help='Insert zero-init residual ClayAdapter on the 3-channel GNM clay render while keeping SmirkGenerator frozen')
+    parser.add_argument('--clay-adapter-channels', type=int, default=cfg.get('clay_adapter_channels', 32), help='Hidden channels for ClayAdapter (default 32, ~11K params)')
+    parser.add_argument('--clay-adapter-lr', type=float, default=cfg.get('clay_adapter_lr', 3e-4), help='Learning rate for ClayAdapter')
+    parser.add_argument('--gan-weight', type=float, default=cfg.get('gan_weight', 0.0), help='Weight for spectral-norm PatchGAN hinge adversarial loss on gnm_recon')
+    parser.add_argument('--gan-lr', type=float, default=cfg.get('gan_lr', 1e-4), help='Learning rate for PatchGANDiscriminator when --gan-weight > 0')
+    parser.add_argument('--sapiens2-weight', type=float, default=cfg.get('sapiens2_weight', 0.0), help='Weight for frozen Meta Sapiens2 human-centric feature cosine loss on gnm_recon')
+    parser.add_argument('--sapiens2-roi-weight', type=float, default=cfg.get('sapiens2_roi_weight', 0.0), help='Weight for zoomed midface ROI Meta Sapiens2 feature cosine loss')
+    parser.add_argument('--sapiens2-arch', type=str, default=cfg.get('sapiens2_arch', 'sapiens2_0.1b'), help='Sapiens2 backbone architecture name (e.g. sapiens2_0.1b, sapiens2_0.4b)')
+    parser.add_argument('--sapiens2-checkpoint', type=Path, default=Path(cfg['sapiens2_checkpoint']) if cfg.get('sapiens2_checkpoint') else None, help='Path to local Sapiens2 .safetensors or .pt checkpoint')
+    parser.add_argument('--sapiens2-code-path', type=Path, default=Path(cfg['sapiens2_code_path']) if cfg.get('sapiens2_code_path') else None, help='Optional path to standalone sapiens2.py (defaults to sibling of --sapiens2-checkpoint)')
+    parser.add_argument('--sapiens2-img-size', type=int, default=cfg.get('sapiens2_img_size', 224), help='Input resolution for Sapiens2FeatureLoss (multiple of 16, default 224)')
     parser.add_argument('--epochs', type=int, default=cfg.get('epochs', 15))
     parser.add_argument('--batch-size', type=int, default=cfg.get('batch_size', 16))
     parser.add_argument('--num-workers', type=int, default=cfg.get('num_workers', 4))
@@ -277,6 +297,14 @@ def compute_batch_losses(
     grad_balancer: Optional[DynamicGradBalancer] = None,
     face_scale: float = 1.0,
     mask_seed: Optional[int] = None,
+    clay_adapter: Optional[torch.nn.Module] = None,
+    sapiens2_loss_fn: Optional[torch.nn.Module] = None,
+    sapiens2_weight: float = 0.0,
+    sapiens2_roi_weight: float = 0.0,
+    discriminator: Optional[torch.nn.Module] = None,
+    gan_weight: float = 0.0,
+    generator_anchor_params: Optional[Dict[str, torch.Tensor]] = None,
+    generator_anchor_weight: float = 0.0,
     teacher_encoder: Optional[torch.nn.Module] = None,
     flame: Optional[torch.nn.Module] = None,
     flame_renderer: Optional[torch.nn.Module] = None,
@@ -310,8 +338,10 @@ def compute_batch_losses(
         deterministic_seed=mask_seed,
         exclude_hint_mask=exclude_hint_mask,
     )
-    gnm_recon = generator(torch.cat([gnm_render, masked_input], dim=1))
+    gen_clay_input = clay_adapter(gnm_render) if clay_adapter is not None else gnm_render
+    gnm_recon = generator(torch.cat([gen_clay_input, masked_input], dim=1))
     gnm_mask = (gnm_render.detach().abs().sum(dim=1, keepdim=True) > 0).float()
+    recon_comp = gnm_recon * gnm_mask + images * (1.0 - gnm_mask)
 
     prior_loss = gnm_parameter_prior(
         params['identity'],
@@ -362,10 +392,18 @@ def compute_batch_losses(
         if (semantic_loss_fn is not None and semantic_weight > 0.0)
         else images.new_zeros(())
     )
+    recon_sapiens2 = (
+        sapiens2_loss_fn(gnm_recon, images, gnm_mask)
+        if (sapiens2_loss_fn is not None and sapiens2_weight > 0.0)
+        else images.new_zeros(())
+    )
     roi_perceptual = images.new_zeros(())
     roi_semantic = images.new_zeros(())
-    if (roi_perceptual_weight > 0.0 and perceptual_loss_fn is not None) or (
-        roi_semantic_weight > 0.0 and semantic_loss_fn is not None
+    roi_sapiens2 = images.new_zeros(())
+    if (
+        (roi_perceptual_weight > 0.0 and perceptual_loss_fn is not None)
+        or (roi_semantic_weight > 0.0 and semantic_loss_fn is not None)
+        or (sapiens2_roi_weight > 0.0 and sapiens2_loss_fn is not None)
     ):
         pred_roi, target_roi = crop_and_resize_midface_roi(
             gnm_recon, images, mp_lm_ndc_all, out_size=roi_crop_size
@@ -374,11 +412,29 @@ def compute_batch_losses(
             roi_perceptual = perceptual_loss_fn(pred_roi, target_roi)
         if roi_semantic_weight > 0.0 and semantic_loss_fn is not None:
             roi_semantic = semantic_loss_fn(pred_roi, target_roi)
+        if sapiens2_roi_weight > 0.0 and sapiens2_loss_fn is not None:
+            roi_sapiens2 = sapiens2_loss_fn(pred_roi, target_roi)
+
+    gan_g_loss = images.new_zeros(())
+    if discriminator is not None and gan_weight > 0.0:
+        prev_disc_grad = [p.requires_grad for p in discriminator.parameters()]
+        for p in discriminator.parameters():
+            p.requires_grad_(False)
+        gan_g_loss = patchgan_generator_loss(discriminator(recon_comp))
+        for p, flag in zip(discriminator.parameters(), prev_disc_grad):
+            p.requires_grad_(flag)
+
+    gen_anchor_loss = (
+        generator_weight_anchor_loss(generator, generator_anchor_params)
+        if (generator_anchor_params is not None and generator_anchor_weight > 0.0)
+        else images.new_zeros(())
+    )
 
     visuals: Dict[str, torch.Tensor] = {
         'images': images,
         'gnm_renders': gnm_render,
         'gnm_recons': gnm_recon,
+        'recon_comp': recon_comp,
     }
 
     if stage == 'teacher':
@@ -504,7 +560,8 @@ def compute_batch_losses(
                 masking_module,
                 deterministic_seed=mask_seed,
             )
-            cycled_image = generator(torch.cat([cycled_render, cycled_masked], dim=1)).clamp(0.0, 1.0)
+            cycled_clay = clay_adapter(cycled_render) if clay_adapter is not None else cycled_render
+            cycled_image = generator(torch.cat([cycled_clay, cycled_masked], dim=1)).clamp(0.0, 1.0)
         cycled_params = encoder(cycled_image)
         cycle_loss = (cycled_params['expression'] - expr_target).square().mean()
 
@@ -515,6 +572,9 @@ def compute_batch_losses(
         + semantic_weight * recon_semantic
         + roi_perceptual_weight * roi_perceptual
         + roi_semantic_weight * roi_semantic
+        + sapiens2_weight * recon_sapiens2
+        + sapiens2_roi_weight * roi_sapiens2
+        + gan_weight * gan_g_loss
     )
     lm_group = (
         selfsup_lm_weight * lm_mse
@@ -535,6 +595,8 @@ def compute_batch_losses(
         total = grad_balancer.combine(group_losses)
     else:
         total = photo_group + lm_group + geom_group
+    if generator_anchor_weight > 0.0:
+        total = total + generator_anchor_weight * gen_anchor_loss
     metrics = {
         'total': float(total.item()),
         'recon_l1': float(recon_l1.item()),
@@ -543,6 +605,10 @@ def compute_batch_losses(
         'semantic': float(recon_semantic.item()),
         'roi_perceptual': float(roi_perceptual.item()),
         'roi_semantic': float(roi_semantic.item()),
+        'sapiens2': float(recon_sapiens2.item()),
+        'roi_sapiens2': float(roi_sapiens2.item()),
+        'gan_g': float(gan_g_loss.item()),
+        'gen_anchor': float(gen_anchor_loss.item()),
         'lm_mse': float(lm_mse.item()),
         'lip_detail': float(lip_detail.item()),
         'brow_detail': float(brow_detail.item()),
@@ -624,6 +690,37 @@ def main() -> None:
     if args.semantic_weight > 0.0 or args.roi_semantic_weight > 0.0:
         semantic_loss_fn = DINOv2SemanticLoss().to(device).eval()
 
+    sapiens2_loss_fn: Optional[torch.nn.Module] = None
+    if args.sapiens2_weight > 0.0 or args.sapiens2_roi_weight > 0.0:
+        if args.sapiens2_checkpoint is None:
+            raise ValueError('--sapiens2-checkpoint is required when --sapiens2-weight or --sapiens2-roi-weight > 0')
+        sapiens2_loss_fn = Sapiens2FeatureLoss(
+            checkpoint_path=args.sapiens2_checkpoint.resolve(),
+            arch=args.sapiens2_arch,
+            code_path=args.sapiens2_code_path.resolve() if args.sapiens2_code_path is not None else None,
+            img_size=args.sapiens2_img_size,
+        ).to(device).eval()
+        print(
+            f'Loaded frozen Sapiens2FeatureLoss ({args.sapiens2_arch}, img_size={args.sapiens2_img_size}) '
+            f'from {args.sapiens2_checkpoint}',
+            flush=True,
+        )
+
+    # Snapshot pretrained SMIRK generator weights before resuming/fine-tuning for L2 anchoring.
+    generator_anchor_params: Optional[Dict[str, torch.Tensor]] = None
+    if args.unfreeze_generator and args.generator_anchor_weight > 0.0:
+        generator_anchor_params = {name: p.detach().clone() for name, p in generator.named_parameters()}
+
+    clay_adapter: Optional[ClayAdapter] = None
+    if args.use_clay_adapter:
+        clay_adapter = ClayAdapter(hidden_channels=args.clay_adapter_channels).to(device)
+        n_adapt = sum(p.numel() for p in clay_adapter.parameters())
+        print(
+            f'Enabled zero-init residual ClayAdapter (ch={args.clay_adapter_channels}, '
+            f'{n_adapt:,} params, lr={args.clay_adapter_lr:g})',
+            flush=True,
+        )
+
     if args.resume is not None:
         resume_state = load_torch_checkpoint(args.resume.resolve())
         state_dict = resume_state.get('encoder_state_dict', resume_state)
@@ -632,6 +729,12 @@ def main() -> None:
         if 'generator_state_dict' in resume_state:
             generator.load_state_dict(resume_state['generator_state_dict'], strict=True)
             print(f'Resumed SmirkGenerator weights from {args.resume}', flush=True)
+        if 'clay_adapter_state_dict' in resume_state:
+            if clay_adapter is None:
+                ch = int(resume_state.get('clay_adapter_channels', args.clay_adapter_channels))
+                clay_adapter = ClayAdapter(hidden_channels=ch).to(device)
+            clay_adapter.load_state_dict(resume_state['clay_adapter_state_dict'], strict=True)
+            print(f'Resumed ClayAdapter weights from {args.resume}', flush=True)
     else:
         loaded = encoder.load_smirk_backbones(smirk_ckpt)
         print(f'Initialized GNMEncoder backbones from SMIRK checkpoint: {loaded}', flush=True)
@@ -640,6 +743,20 @@ def main() -> None:
         for param in generator.parameters():
             param.requires_grad_(True)
         print(f'Unfroze SmirkGenerator for joint fine-tuning (lr={args.generator_lr:g})', flush=True)
+
+    discriminator: Optional[PatchGANDiscriminator] = None
+    disc_optimizer: Optional[torch.optim.Optimizer] = None
+    if args.gan_weight > 0.0:
+        discriminator = PatchGANDiscriminator().to(device)
+        disc_optimizer = torch.optim.Adam(discriminator.parameters(), lr=args.gan_lr, betas=(0.0, 0.9))
+        for group in disc_optimizer.param_groups:
+            group['base_lr'] = group['lr']
+        n_disc = sum(p.numel() for p in discriminator.parameters())
+        print(
+            f'Enabled spectral-norm PatchGANDiscriminator ({n_disc:,} params, '
+            f'gan_weight={args.gan_weight:g}, gan_lr={args.gan_lr:g})',
+            flush=True,
+        )
 
     anchor_encoder: Optional[torch.nn.Module] = None
     if (
@@ -731,6 +848,17 @@ def main() -> None:
         'allow_scratch_selfsup': args.allow_scratch_selfsup,
         'unfreeze_generator': args.unfreeze_generator,
         'generator_lr': args.generator_lr if args.unfreeze_generator else None,
+        'freeze_generator_norms': args.freeze_generator_norms,
+        'generator_anchor_weight': args.generator_anchor_weight,
+        'use_clay_adapter': clay_adapter is not None,
+        'clay_adapter_channels': clay_adapter.hidden_channels if clay_adapter is not None else None,
+        'clay_adapter_lr': args.clay_adapter_lr if clay_adapter is not None else None,
+        'gan_weight': args.gan_weight,
+        'gan_lr': args.gan_lr if args.gan_weight > 0.0 else None,
+        'sapiens2_weight': args.sapiens2_weight,
+        'sapiens2_roi_weight': args.sapiens2_roi_weight,
+        'sapiens2_arch': args.sapiens2_arch if (args.sapiens2_weight > 0.0 or args.sapiens2_roi_weight > 0.0) else None,
+        'sapiens2_img_size': args.sapiens2_img_size if (args.sapiens2_weight > 0.0 or args.sapiens2_roi_weight > 0.0) else None,
         'head_lr': args.head_lr,
         'backbone_lr': args.backbone_lr,
         'lr_schedule': args.lr_schedule,
@@ -785,6 +913,9 @@ def main() -> None:
         'freeze_shape': args.freeze_shape,
         'freeze_expression_backbone': args.freeze_expression_backbone,
         'unfreeze_generator': args.unfreeze_generator,
+        'use_clay_adapter': clay_adapter is not None,
+        'gan_weight': args.gan_weight,
+        'sapiens2_weight': args.sapiens2_weight,
     }
     targets_list = (
         ['frozen_SMIRK_FLAME_render', 'FLAME_68_landmarks', 'real_RGB_recon']
@@ -834,6 +965,8 @@ def main() -> None:
     initial_groups = encoder.parameter_groups(args.head_lr, args.backbone_lr)
     if args.unfreeze_generator:
         initial_groups.append({'params': list(generator.parameters()), 'lr': args.generator_lr})
+    if clay_adapter is not None:
+        initial_groups.append({'params': list(clay_adapter.parameters()), 'lr': args.clay_adapter_lr})
     for group in initial_groups:
         group['base_lr'] = group['lr']
     optimizer = torch.optim.Adam(initial_groups)
@@ -918,6 +1051,12 @@ def main() -> None:
         encoder.train()
         if args.unfreeze_generator:
             generator.train()
+            if args.freeze_generator_norms:
+                freeze_norm_layers(generator)
+        if clay_adapter is not None:
+            clay_adapter.train()
+        if discriminator is not None:
+            discriminator.train()
         encoder.set_backbones_trainable(backbones_unfrozen)
         if args.freeze_shape:
             encoder.shape_encoder.requires_grad_(False)
@@ -937,12 +1076,14 @@ def main() -> None:
         lr_mult = apply_lr_schedule(
             optimizer, epoch, args.epochs, args.lr_schedule, args.min_lr_ratio
         )
+        if disc_optimizer is not None:
+            apply_lr_schedule(disc_optimizer, epoch, args.epochs, args.lr_schedule, args.min_lr_ratio)
 
         train_accum: Dict[str, float] = {}
         train_steps = 0
         for batch in train_loader:
             optimizer.zero_grad(set_to_none=True)
-            loss, batch_metrics, _ = compute_batch_losses(
+            loss, batch_metrics, step_visuals = compute_batch_losses(
                 args.stage,
                 batch,
                 encoder,
@@ -982,6 +1123,14 @@ def main() -> None:
                 grad_balancer=grad_balancer,
                 face_scale=face_scale,
                 mask_seed=None,
+                clay_adapter=clay_adapter,
+                sapiens2_loss_fn=sapiens2_loss_fn,
+                sapiens2_weight=args.sapiens2_weight,
+                sapiens2_roi_weight=args.sapiens2_roi_weight,
+                discriminator=discriminator,
+                gan_weight=args.gan_weight,
+                generator_anchor_params=generator_anchor_params,
+                generator_anchor_weight=args.generator_anchor_weight,
                 teacher_encoder=teacher_encoder,
                 flame=flame,
                 flame_renderer=flame_renderer,
@@ -993,7 +1142,20 @@ def main() -> None:
             torch.nn.utils.clip_grad_norm_(encoder.parameters(), 1.0, error_if_nonfinite=True)
             if args.unfreeze_generator:
                 torch.nn.utils.clip_grad_norm_(generator.parameters(), 1.0, error_if_nonfinite=True)
+            if clay_adapter is not None:
+                torch.nn.utils.clip_grad_norm_(clay_adapter.parameters(), 1.0, error_if_nonfinite=True)
             optimizer.step()
+            if discriminator is not None and disc_optimizer is not None:
+                for p in discriminator.parameters():
+                    p.requires_grad_(True)
+                disc_optimizer.zero_grad(set_to_none=True)
+                real_logits = discriminator(step_visuals['images'])
+                fake_logits = discriminator(step_visuals['recon_comp'].detach())
+                d_loss = patchgan_discriminator_loss(real_logits, fake_logits)
+                d_loss.backward()
+                torch.nn.utils.clip_grad_norm_(discriminator.parameters(), 1.0, error_if_nonfinite=True)
+                disc_optimizer.step()
+                batch_metrics['gan_d'] = float(d_loss.item())
             for key, val in batch_metrics.items():
                 train_accum[key] = train_accum.get(key, 0.0) + val
             train_steps += 1
@@ -1003,6 +1165,10 @@ def main() -> None:
         encoder.eval()
         if args.unfreeze_generator:
             generator.eval()
+        if clay_adapter is not None:
+            clay_adapter.eval()
+        if discriminator is not None:
+            discriminator.eval()
         val_accum: Dict[str, float] = {}
         val_steps = 0
         first_visuals = None
@@ -1047,6 +1213,12 @@ def main() -> None:
                     recon_grad_weight=args.recon_grad_weight,
                     face_scale=face_scale,
                     mask_seed=args.seed * 10000 + val_steps,
+                    clay_adapter=clay_adapter,
+                    sapiens2_loss_fn=sapiens2_loss_fn,
+                    sapiens2_weight=args.sapiens2_weight,
+                    sapiens2_roi_weight=args.sapiens2_roi_weight,
+                    generator_anchor_params=generator_anchor_params,
+                    generator_anchor_weight=args.generator_anchor_weight,
                     teacher_encoder=teacher_encoder,
                     flame=flame,
                     flame_renderer=flame_renderer,
@@ -1104,6 +1276,12 @@ def main() -> None:
                         recon_grad_weight=args.recon_grad_weight,
                         face_scale=face_scale,
                         mask_seed=args.seed * 20000 + rep_steps,
+                        clay_adapter=clay_adapter,
+                        sapiens2_loss_fn=sapiens2_loss_fn,
+                        sapiens2_weight=args.sapiens2_weight,
+                        sapiens2_roi_weight=args.sapiens2_roi_weight,
+                        generator_anchor_params=generator_anchor_params,
+                        generator_anchor_weight=args.generator_anchor_weight,
                         teacher_encoder=teacher_encoder,
                         flame=flame,
                         flame_renderer=flame_renderer,
@@ -1135,6 +1313,9 @@ def main() -> None:
         }
         if args.unfreeze_generator or args.adapt_generator_epochs > 0:
             ckpt_payload['generator_state_dict'] = generator.state_dict()
+        if clay_adapter is not None:
+            ckpt_payload['clay_adapter_state_dict'] = clay_adapter.state_dict()
+            ckpt_payload['clay_adapter_channels'] = clay_adapter.hidden_channels
         torch.save(ckpt_payload, output_dir / 'latest.pt')
         if val_avg['total'] < best_val_loss:
             best_val_loss = val_avg['total']
@@ -1164,6 +1345,10 @@ def main() -> None:
                 f' val_sem={val_avg["semantic"]:.4f} val_anc={val_avg["anchor"]:.5f}'
                 + (f' val_roip={val_avg["roi_perceptual"]:.4f}' if args.roi_perceptual_weight > 0.0 else '')
                 + (f' val_rois={val_avg["roi_semantic"]:.4f}' if args.roi_semantic_weight > 0.0 else '')
+                + (f' val_sap2={val_avg["sapiens2"]:.4f}' if args.sapiens2_weight > 0.0 else '')
+                + (f' val_roisap2={val_avg["roi_sapiens2"]:.4f}' if args.sapiens2_roi_weight > 0.0 else '')
+                + (f' tr_ganD={train_avg.get("gan_d", 0.0):.3f}' if args.gan_weight > 0.0 else '')
+                + (f' val_ganc={val_avg["gen_anchor"]:.2e}' if args.generator_anchor_weight > 0.0 else '')
                 + (f' val_lap={val_avg["laplacian"]:.2e}' if args.laplacian_weight > 0.0 else '')
                 + (f' val_cnt={val_avg["contact"]:.2e}' if args.contact_weight > 0.0 else '')
             )

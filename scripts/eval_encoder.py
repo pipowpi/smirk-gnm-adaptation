@@ -20,7 +20,7 @@ import math
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
@@ -30,6 +30,7 @@ from torch.utils.data import DataLoader, Subset
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / 'src'))
 
+from smirk_gnm.clay_adapter import ClayAdapter
 from smirk_gnm.dataset import FaceCropDataset, build_gnm_masked_input, pixels_to_ndc
 from smirk_gnm.env import git_metadata, resolve_project_paths
 from smirk_gnm.geometry import similarity
@@ -536,6 +537,13 @@ def main() -> None:
             print(f'Loaded fine-tuned SmirkGenerator weights from {ckpt_resolved}', flush=True)
         else:
             cand_generator = generator
+        has_clay_adapter = 'clay_adapter_state_dict' in ckpt
+        cand_clay_adapter: Optional[ClayAdapter] = None
+        if has_clay_adapter:
+            ch = int(ckpt.get('clay_adapter_channels', 32))
+            cand_clay_adapter = ClayAdapter(hidden_channels=ch).to(device).eval()
+            cand_clay_adapter.load_state_dict(ckpt['clay_adapter_state_dict'], strict=True)
+            print(f'Loaded ClayAdapter (ch={ch}) from {ckpt_resolved}', flush=True)
 
         accum = {
             'iou': 0.0,
@@ -583,7 +591,8 @@ def main() -> None:
                     images, landmarks_px, gnm_render, create_face_hull_mask, masking_module,
                     deterministic_seed=args.seed * 10000 + step,
                 )
-                gnm_recon = cand_generator(torch.cat([gnm_render, masked_input], dim=1))
+                gen_clay = cand_clay_adapter(gnm_render) if cand_clay_adapter is not None else gnm_render
+                gnm_recon = cand_generator(torch.cat([gen_clay, masked_input], dim=1))
 
                 gnm_mask = (gnm_render.abs().sum(dim=1, keepdim=True) > 0).float()
                 ref_render = flame_cache[step]['render'].to(device)
@@ -657,6 +666,7 @@ def main() -> None:
             'epoch': ckpt.get('epoch'),
             'stage': ckpt.get('stage'),
             'has_custom_generator': has_custom_generator,
+            'has_clay_adapter': has_clay_adapter,
             'silhouette_iou': accum['iou'] / n_eval,
             'render_l1': accum['render_l1'] / n_eval,
             'render_grad_l1': accum['render_grad_l1'] / n_eval,

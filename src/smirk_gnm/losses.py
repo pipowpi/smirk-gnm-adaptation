@@ -1,7 +1,9 @@
 """Differentiable loss functions for two-stage GNMEncoder training."""
 from __future__ import annotations
 
-from typing import Optional, Sequence
+import importlib.util
+from pathlib import Path
+from typing import Dict, Optional, Sequence, Union
 
 import torch
 import torch.nn as nn
@@ -539,3 +541,216 @@ class DynamicGradBalancer:
             total = term if total is None else (total + term)
         assert total is not None
         return total
+
+
+class PatchGANDiscriminator(nn.Module):
+    """Lightweight 3-layer spectral-normalized PatchGAN discriminator for Option 2 sharpness.
+
+    Prevents L1/VGG blur when fine-tuning ``SmirkGenerator`` (31.38M) or ``ClayAdapter``
+    without requiring heavy StyleGAN/Perceptual discriminator memory.
+    """
+
+    def __init__(self, in_channels: int = 3, base_channels: int = 64) -> None:
+        super().__init__()
+        sn = nn.utils.spectral_norm
+        self.net = nn.Sequential(
+            sn(nn.Conv2d(in_channels, base_channels, kernel_size=4, stride=2, padding=1)),
+            nn.LeakyReLU(0.2, inplace=True),
+            sn(nn.Conv2d(base_channels, base_channels * 2, kernel_size=4, stride=2, padding=1)),
+            nn.LeakyReLU(0.2, inplace=True),
+            sn(nn.Conv2d(base_channels * 2, base_channels * 4, kernel_size=4, stride=2, padding=1)),
+            nn.LeakyReLU(0.2, inplace=True),
+            sn(nn.Conv2d(base_channels * 4, 1, kernel_size=4, stride=1, padding=1)),
+        )
+
+    def forward(self, image: Tensor) -> Tensor:
+        """Return spatial realism logits for ``(B, 3, H, W)`` images in ``[0, 1]``."""
+        return self.net(image * 2.0 - 1.0)
+
+
+def patchgan_discriminator_loss(real_logits: Tensor, fake_logits: Tensor) -> Tensor:
+    """Hinge discriminator loss: ``0.5 * (E[ReLU(1 - D(x))] + E[ReLU(1 + D(G(z)))])``."""
+    return 0.5 * (F.relu(1.0 - real_logits).mean() + F.relu(1.0 + fake_logits).mean())
+
+
+def patchgan_generator_loss(fake_logits: Tensor) -> Tensor:
+    """Hinge generator loss: ``-E[D(G(z))]``."""
+    return -fake_logits.mean()
+
+
+def generator_weight_anchor_loss(
+    module: nn.Module,
+    anchor_params: Dict[str, Tensor],
+) -> Tensor:
+    """Mean squared L2 weight drift from pretrained ``SmirkGenerator`` initialization."""
+    total: Optional[Tensor] = None
+    count = 0
+    for name, param in module.named_parameters():
+        if not param.requires_grad or name not in anchor_params:
+            continue
+        diff_sq = (param - anchor_params[name]).square().mean()
+        total = diff_sq if total is None else (total + diff_sq)
+        count += 1
+    if total is None or count == 0:
+        ref = next(module.parameters())
+        return ref.new_zeros(())
+    return total / float(count)
+
+
+def freeze_norm_layers(module: nn.Module) -> int:
+    """Set all BatchNorm/InstanceNorm layers inside ``module`` to eval mode.
+
+    Preserves pretrained in-the-wild running statistics when fine-tuning
+    ``SmirkGenerator`` on smaller or studio-heavy datasets (e.g., FEED).
+    """
+    norm_types = (
+        nn.BatchNorm1d,
+        nn.BatchNorm2d,
+        nn.BatchNorm3d,
+        nn.SyncBatchNorm,
+        nn.InstanceNorm1d,
+        nn.InstanceNorm2d,
+        nn.InstanceNorm3d,
+    )
+    frozen = 0
+    for submodule in module.modules():
+        if isinstance(submodule, norm_types):
+            submodule.eval()
+            frozen += 1
+    return frozen
+
+
+def _load_sapiens2_backbone(
+    arch: str,
+    checkpoint_path: Union[str, Path],
+    code_path: Optional[Union[str, Path]] = None,
+    img_size: int = 224,
+    patch_size: int = 16,
+) -> nn.Module:
+    """Load Meta's standalone Sapiens2 ViT backbone from ``sapiens2.py`` and weights."""
+    ckpt = Path(checkpoint_path).resolve()
+    if not ckpt.is_file():
+        raise FileNotFoundError(f'Sapiens2 checkpoint not found: {ckpt}')
+
+    sapiens_cls = None
+    candidate_code = Path(code_path).resolve() if code_path is not None else (ckpt.parent / 'sapiens2.py')
+    if candidate_code.is_file():
+        spec = importlib.util.spec_from_file_location('sapiens2_standalone', str(candidate_code))
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f'Unable to load Sapiens2 standalone module from {candidate_code}')
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        sapiens_cls = getattr(mod, 'Sapiens2', None)
+    else:
+        try:
+            from sapiens2 import Sapiens2 as imported_cls  # type: ignore[import-not-found]
+
+            sapiens_cls = imported_cls
+        except ImportError as exc:
+            raise FileNotFoundError(
+                f'Standalone sapiens2.py not found at {candidate_code} and sapiens2 is not installed. '
+                'Download https://raw.githubusercontent.com/facebookresearch/sapiens2/main/sapiens/backbones/standalone/sapiens2.py '
+                'and pass --sapiens2-code-path (or place it next to the checkpoint).'
+            ) from exc
+
+    if sapiens_cls is None:
+        raise AttributeError(f'Sapiens2 class not found in {candidate_code}')
+
+    model = sapiens_cls(arch=arch, img_size=(img_size, img_size), patch_size=patch_size).eval()
+    if ckpt.suffix == '.safetensors':
+        from safetensors.torch import load_file
+
+        state = load_file(str(ckpt))
+    else:
+        raw = torch.load(str(ckpt), map_location='cpu')
+        state = raw.get('state_dict', raw.get('model', raw)) if isinstance(raw, dict) else raw
+
+    cleaned: Dict[str, Tensor] = {}
+    for key, val in state.items():
+        new_key = key[len('backbone.'):] if key.startswith('backbone.') else key
+        cleaned[new_key] = val
+    model.load_state_dict(cleaned, strict=False)
+    return model
+
+
+class Sapiens2FeatureLoss(nn.Module):
+    """Frozen human-centric Meta Sapiens2 (ICLR 2026) feature cosine loss.
+
+    Replaces SMIRK's non-commercial AffectNet EmotionNet with a human-centric ViT
+    foundation model pretrained on 1B human images (MAE + contrastive). Combines
+    global pooled cosine distance with spatial patch-token cosine distance so fine
+    facial micro-expressions (brow tension, nose scrunch, lip creases) receive
+    direct spatial supervision.
+    """
+
+    def __init__(
+        self,
+        checkpoint_path: Optional[Union[str, Path]] = None,
+        arch: str = 'sapiens2_0.1b',
+        code_path: Optional[Union[str, Path]] = None,
+        img_size: int = 224,
+        patch_size: int = 16,
+        backbone: Optional[nn.Module] = None,
+    ) -> None:
+        super().__init__()
+        if img_size % patch_size != 0:
+            raise ValueError(f'img_size ({img_size}) must be divisible by patch_size ({patch_size})')
+        if backbone is not None:
+            self.backbone = backbone.eval()
+        else:
+            if checkpoint_path is None:
+                raise ValueError('checkpoint_path is required when backbone is not injected')
+            self.backbone = _load_sapiens2_backbone(
+                arch=arch,
+                checkpoint_path=checkpoint_path,
+                code_path=code_path,
+                img_size=img_size,
+                patch_size=patch_size,
+            )
+        for param in self.backbone.parameters():
+            param.requires_grad_(False)
+        self.img_size = int(img_size)
+        self.register_buffer('mean', torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
+        self.register_buffer('std', torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
+
+    @staticmethod
+    def _extract_feature_tensor(raw_out: object) -> Tensor:
+        if isinstance(raw_out, (tuple, list)):
+            feat = raw_out[-1]
+        elif isinstance(raw_out, dict):
+            feat = next(iter(raw_out.values()))
+        else:
+            feat = raw_out
+        assert isinstance(feat, Tensor)
+        return feat
+
+    @staticmethod
+    def _cosine_feature_distance(feat_pred: Tensor, feat_target: Tensor) -> Tensor:
+        if feat_pred.ndim == 4:
+            # (B, C, H, W): combine spatial patch cosine distance with global-pooled cosine distance.
+            spatial = (1.0 - F.cosine_similarity(feat_pred, feat_target, dim=1)).mean()
+            pooled_p = feat_pred.mean(dim=(2, 3))
+            pooled_t = feat_target.mean(dim=(2, 3))
+            global_d = (1.0 - F.cosine_similarity(pooled_p, pooled_t, dim=-1)).mean()
+            return 0.5 * (spatial + global_d)
+        if feat_pred.ndim == 3:
+            # (B, N, D): combine per-token cosine distance with mean-pooled cosine distance.
+            token_d = (1.0 - F.cosine_similarity(feat_pred, feat_target, dim=-1)).mean()
+            global_d = (1.0 - F.cosine_similarity(feat_pred.mean(dim=1), feat_target.mean(dim=1), dim=-1)).mean()
+            return 0.5 * (token_d + global_d)
+        return (1.0 - F.cosine_similarity(feat_pred, feat_target, dim=-1)).mean()
+
+    def forward(self, pred: Tensor, target: Tensor, mask: Optional[Tensor] = None) -> Tensor:
+        """Compute Sapiens2 cosine feature distance on ``(B, 3, H, W)`` images in ``[0, 1]``."""
+        if mask is not None:
+            pred = pred * mask + target * (1.0 - mask)
+        if pred.shape[-2:] != (self.img_size, self.img_size):
+            pred = F.interpolate(pred, size=(self.img_size, self.img_size), mode='bilinear', align_corners=False)
+            target = F.interpolate(target, size=(self.img_size, self.img_size), mode='bilinear', align_corners=False)
+        x_pred = (pred - self.mean) / self.std
+        x_target = (target - self.mean) / self.std
+
+        feat_pred = self._extract_feature_tensor(self.backbone(x_pred))
+        with torch.no_grad():
+            feat_target = self._extract_feature_tensor(self.backbone(x_target))
+        return self._cosine_feature_distance(feat_pred, feat_target)
