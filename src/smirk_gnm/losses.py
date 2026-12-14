@@ -750,6 +750,14 @@ class Sapiens2FeatureLoss(nn.Module):
         x_pred = (pred - self.mean) / self.std
         x_target = (target - self.mean) / self.std
 
+        if pred.is_cuda:
+            amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+            with torch.amp.autocast('cuda', dtype=amp_dtype):
+                feat_pred = self._extract_feature_tensor(self.backbone(x_pred))
+                with torch.no_grad():
+                    feat_target = self._extract_feature_tensor(self.backbone(x_target))
+            return self._cosine_feature_distance(feat_pred.float(), feat_target.float())
+
         feat_pred = self._extract_feature_tensor(self.backbone(x_pred))
         with torch.no_grad():
             feat_target = self._extract_feature_tensor(self.backbone(x_target))
