@@ -37,7 +37,7 @@ CSE 527: Computer Vision (Fall 2026)\\
 \maketitle
 
 \begin{abstract}
-Monocular 3D facial reconstruction pipelines such as SMIRK rely on the FLAME morphable model (5,023 vertices, 50 expression dimensions), which carries restrictive non-commercial licensing and limited mesh density around fine facial creases. We present \textbf{SMIRK-GNM}, a controlled feasibility and parity study that replaces FLAME with Google's Apache-2.0 Global Neural Model (GNM; 17,821 vertices, 170 facial identity and 350 regional expression dimensions) while keeping SMIRK's three MobileNetV3-Large encoders and frozen neural translator (\texttt{SmirkGenerator}) strictly unchanged at inference, with zero FLAME dependency at Stage~2 and test time. Overcoming three core geometric obstacles---front-face silhouette alignment, shading-manifold collapse under pure self-supervision, and orthographic-blind depth shear across GNM's 350-dimensional regional expression basis---we introduce a two-stage training recipe culminating in a canonical 3D cross-boundary lip/eyelid contact loss combined with frequency-selective surface-graph Laplacian displacement regularization. Evaluated with paired 95\% confidence intervals across held-out FEED ($N{=}300$), CelebA+FFHQ ($N{=}300$), an 8-subject unseen FEED generalization split ($N{=}800$), and two unseen multi-view FEED splits (6,622 and 3,336 synchronized camera pairs), our locked hero model (\texttt{S2-Contact100-Lap150}) achieves reconstruction parity with SMIRK-FLAME on fresh-UNet Table~2 probes, edges out FLAME on 8 unseen expressive subjects ($+0.097 \pm 0.046$\,dB PSNR, $-0.00099$ Face L1, $-0.00098$ Mouth L1, $-19.8\%$ Inner NME, $2.54$\,mm 3D parity), improves calibrated physical-mm cross-view mouth 3D consistency by $22.7\%$ ($-26.6\%$ mouth $|\Delta Z|$) and neutral-mesh 3D shape invariance by $10.9\%\text{--}16.7\%$, runs faster end-to-end ($31.64$ vs.\ $33.32$\,ms at $B{=}1$), and demonstrates clean $4\times 4$ identity--expression disentanglement.
+Monocular 3D facial reconstruction pipelines such as SMIRK rely on the FLAME morphable model (5,023 vertices, 50 expression dimensions), which carries restrictive non-commercial licensing and limited mesh density around fine facial creases. We present \textbf{SMIRK-GNM}, a controlled feasibility and parity study that replaces FLAME with Google's Apache-2.0 Global Neural Model (GNM; 17,821 vertices, 170 facial identity and 350 regional expression dimensions) while keeping SMIRK's three MobileNetV3-Large encoders and frozen neural translator (\texttt{SmirkGenerator}) strictly unchanged at inference, with zero FLAME dependency at Stage~2 and test time. Overcoming three core geometric obstacles---front-face silhouette alignment, shading-manifold collapse under pure self-supervision, and orthographic-blind depth shear across GNM's 350-dimensional regional expression basis---we introduce a two-stage training recipe culminating in a canonical 3D cross-boundary lip/eyelid contact loss combined with frequency-selective surface-graph Laplacian displacement regularization. Evaluated with paired 95\% confidence intervals across held-out FEED ($N{=}300$), CelebA+FFHQ ($N{=}300$), an 8-subject unseen FEED generalization split ($N{=}800$), and two unseen multi-view FEED splits (6,622 and 3,336 synchronized camera pairs), our locked hero model (\texttt{SMIRK-GNM (Ours)}) achieves reconstruction parity with SMIRK-FLAME on fresh-UNet Table~2 probes, edges out FLAME on 8 unseen expressive subjects ($+0.097 \pm 0.046$\,dB PSNR, $-0.00099$ Face L1, $-0.00098$ Mouth L1, $-19.8\%$ Inner NME, $2.54$\,mm 3D parity), improves calibrated physical-mm cross-view mouth 3D consistency by $22.7\%$ ($-26.6\%$ mouth $|\Delta Z|$) and neutral-mesh 3D shape invariance by $10.9\%\text{--}16.7\%$, runs faster end-to-end ($31.64$ vs.\ $33.32$\,ms at $B{=}1$), and demonstrates clean $4\times 4$ identity--expression disentanglement.
 \end{abstract}
 
 \section{Introduction}
@@ -94,7 +94,7 @@ where $w_p = \exp\!\big(-\mathrm{ReLU}(\Delta y_p)_{\perp} / \tau\big)$ with $\t
 \section{Results}
 
 \subsection{Main Parity Ladder \& Final Model}
-Table~\ref{tab:main} summarizes the progression from Stage~1 5k to our final Stage~2 model (\texttt{S2-Contact100-Lap150}, 10 epochs). On held-out CelebA+FFHQ, Stage~1 (\texttt{S1-Robust}) achieves near-exact statistical parity with SMIRK-FLAME ($0.9686$ IoU, $3.23$\,ms/img). Stage~2 zero-FLAME fine-tuning unlocks markedly stronger 3D clay expressivity on unseen FEED subjects, cutting Inner NME from $0.0678$ to $0.0469\text{--}0.0491$ and significantly beating SMIRK-FLAME on PSNR and Face/Mouth L1. Crucially, adding canonical 3D contact + light Laplacian (\texttt{S2-Contact100-Lap150}) produces the best overall balance across both domains: it achieves the \textbf{lowest FEED Mouth L1 ($0.04749$, $-0.00124$ vs.\ FLAME)} and \textbf{highest FEED DINOv2 ($0.9479$)}, while outperforming unregularized \texttt{S2-RobustSem} on \textbf{every single CelebA+FFHQ metric}---beating FLAME on Face L1 ($0.04939$) and DINOv2 ($0.9357$) and tying FLAME on PSNR ($25.29$\,dB, $\Delta{=}-0.021 \pm 0.069$) at $3.13\text{--}3.21$\,ms/img.
+Table~\ref{tab:main} summarizes the progression from Stage~1 5k to our final Stage~2 model (\texttt{SMIRK-GNM (Ours)}, 10 epochs). On held-out CelebA+FFHQ, \texttt{Stage 1} achieves near-exact statistical parity with SMIRK-FLAME ($0.9686$ IoU, $3.23$\,ms/img). Stage~2 zero-FLAME fine-tuning unlocks markedly stronger 3D clay expressivity on unseen FEED subjects, cutting Inner NME from $0.0678$ to $0.0469\text{--}0.0491$ and significantly beating SMIRK-FLAME on PSNR and Face/Mouth L1. Crucially, adding canonical 3D contact + light Laplacian (\texttt{SMIRK-GNM (Ours)}) produces the best overall balance across both domains: it achieves the \textbf{lowest FEED Mouth L1 ($0.04749$, $-0.00124$ vs.\ FLAME)} and \textbf{highest FEED DINOv2 ($0.9479$)}, while outperforming unregularized \texttt{Stage 2 (No 3D Reg.)} on \textbf{every single CelebA+FFHQ metric}---beating FLAME on Face L1 ($0.04939$) and DINOv2 ($0.9357$) and tying FLAME on PSNR ($25.29$\,dB, $\Delta{=}-0.021 \pm 0.069$) at $3.13\text{--}3.21$\,ms/img.
 
 \begin{table*}[t]
 \centering
@@ -111,20 +111,20 @@ Table~\ref{tab:main} summarizes the progression from Stage~1 5k to our final Sta
 \midrule
 SMIRK-FLAME (ref) & 1.0000 & 0.0678 & 0.04873 & 0.000 (27.04) & 0.3513 & 1.0000 & 0.04970 & 0.000 (25.31) & 0.4063 & 0.9356 \\
 \midrule
-S1-5k (v2) & 0.9334 & 0.0802 & 0.05012 & $-0.500$ & 0.3626 & 0.9488 & 0.05041 & $-0.170$ & 0.4151 & 0.9320 \\
-S1-20k (CelebA+FFHQ) & 0.9513 & 0.0721 & 0.04922 & $-0.220$ & 0.3574 & 0.9632 & 0.04943 & $-0.010$ & \textbf{0.4029} & 0.9357 \\
-S1-Robust (15 ep) & \textbf{0.9644} & 0.0678 & 0.04810 & $+0.031 \pm .060$ & \textbf{0.3531} & \textbf{0.9686} & 0.05000 & $-0.067 \pm .062$ & 0.4088 & 0.9322 \\
+Stage 1 (5k) & 0.9334 & 0.0802 & 0.05012 & $-0.500$ & 0.3626 & 0.9488 & 0.05041 & $-0.170$ & 0.4151 & 0.9320 \\
+Stage 1 (20k) & 0.9513 & 0.0721 & 0.04922 & $-0.220$ & 0.3574 & 0.9632 & 0.04943 & $-0.010$ & \textbf{0.4029} & 0.9357 \\
+Stage 1 (15 ep) & \textbf{0.9644} & 0.0678 & 0.04810 & $+0.031 \pm .060$ & \textbf{0.3531} & \textbf{0.9686} & 0.05000 & $-0.067 \pm .062$ & 0.4088 & 0.9322 \\
 \midrule
-S2-RobustSem (10 ep) & 0.9416 & \textbf{0.0469} & 0.04776 & $\mathbf{+0.188 \pm .070}$ & 0.3549 & 0.9516 & 0.04970 & $-0.035 \pm .067$ & 0.4139 & 0.9353 \\
-S2-Contact100 (10 ep) & 0.9420 & 0.0480 & 0.04762 & $+0.154 \pm .069$ & 0.3545 & 0.9527 & 0.04976 & $-0.053 \pm .066$ & 0.4133 & 0.9349 \\
-\textbf{S2-Contact100-Lap150} & 0.9418 & 0.0491 & \textbf{0.04749} & $+0.123 \pm .069$ & 0.3554 & 0.9533 & \textbf{0.04939} & $\mathbf{-0.021 \pm .069}$ & \textbf{0.4124} & \textbf{0.9357} \\
+Stage 2 (No 3D Reg.) (10 ep) & 0.9416 & \textbf{0.0469} & 0.04776 & $\mathbf{+0.188 \pm .070}$ & 0.3549 & 0.9516 & 0.04970 & $-0.035 \pm .067$ & 0.4139 & 0.9353 \\
+Stage 2 (+Contact) (10 ep) & 0.9420 & 0.0480 & 0.04762 & $+0.154 \pm .069$ & 0.3545 & 0.9527 & 0.04976 & $-0.053 \pm .066$ & 0.4133 & 0.9349 \\
+\textbf{SMIRK-GNM (Ours)} & 0.9418 & 0.0491 & \textbf{0.04749} & $+0.123 \pm .069$ & 0.3554 & 0.9533 & \textbf{0.04939} & $\mathbf{-0.021 \pm .069}$ & \textbf{0.4124} & \textbf{0.9357} \\
 \bottomrule
 \end{tabular}
 }
 \end{table*}
 
 \subsection{Unseen 8-Subject Generalization, Multi-Seed Stability \& DINOv2 Ablation}
-Because the primary FEED validation split contains only 2 unseen subjects, we evaluated our locked hero model without retraining on \textbf{8 brand-new unseen FEED subjects ($N{=}800$)} alongside a second random seed (\texttt{seed=123}) and a 1-factor DINOv2 removal ablation (Table~\ref{tab:unseen8}). On all 8 unseen subjects, \texttt{S2-Contact100-Lap150} significantly beats SMIRK-FLAME on PSNR ($+0.097 \pm 0.046$\,dB), SSIM ($+0.0012 \pm 0.0007$), Face L1 ($-0.00099 \pm 0.00028$), and Mouth L1 ($-0.00098 \pm 0.00063$), cuts Inner NME by $19.8\%$ ($0.0786 \to 0.0630$), and maintains $2.54$\,mm 3D parity and $0.63\times 10^{-3}$ closed-lip shear with only $+1.5\%$ relative blind AlexNet delta. A 1-factor static generator-adapted variant (\texttt{S2-GenAdapt-Static}) improves L1/PSNR via L1-adapted generator smoothing but degrades blind AlexNet by $+0.0216$, confirming our locked frozen-generator hero is superior. Across seeds, variance is minimal ($0.006\text{--}0.06$\,dB PSNR, $0.01\text{--}0.02$\,mm 3D parity); removing DINOv2 incurs a small CelebA perceptual drop ($-0.053$\,dB PSNR, $+0.0026$ blind AlexNet) while FEED differences sit within seed noise.
+Because the primary FEED validation split contains only 2 unseen subjects, we evaluated our locked hero model without retraining on \textbf{8 brand-new unseen FEED subjects ($N{=}800$)} alongside a second random seed (\texttt{seed=123}) and a 1-factor DINOv2 removal ablation (Table~\ref{tab:unseen8}). On all 8 unseen subjects, \texttt{SMIRK-GNM (Ours)} significantly beats SMIRK-FLAME on PSNR ($+0.097 \pm 0.046$\,dB), SSIM ($+0.0012 \pm 0.0007$), Face L1 ($-0.00099 \pm 0.00028$), and Mouth L1 ($-0.00098 \pm 0.00063$), cuts Inner NME by $19.8\%$ ($0.0786 \to 0.0630$), and maintains $2.54$\,mm 3D parity and $0.63\times 10^{-3}$ closed-lip shear with only $+1.5\%$ relative blind AlexNet delta. A 1-factor static generator-adapted variant (\texttt{SMIRK-GNM (+GenAdapt)}) improves L1/PSNR via L1-adapted generator smoothing but degrades blind AlexNet by $+0.0216$, confirming our locked frozen-generator hero is superior. Across seeds, variance is minimal ($0.006\text{--}0.06$\,dB PSNR, $0.01\text{--}0.02$\,mm 3D parity); removing DINOv2 incurs a small CelebA perceptual drop ($-0.053$\,dB PSNR, $+0.0026$ blind AlexNet) while FEED differences sit within seed noise.
 
 \begin{table}[t]
 \centering
@@ -140,7 +140,7 @@ Because the primary FEED validation split contains only 2 unseen subjects, we ev
 \multicolumn{6}{l}{\emph{Brand-New 8-Subject Unseen FEED ($N{=}800$; FLAME ref: PSNR 25.74, Alex 0.5490)}} \\
 SMIRK-FLAME (ref) & 0.0786 & 0.000 & 0.0000 & 0.00 & n/a \\
 \textbf{Hero (Contact+Lap)} & \textbf{0.0630} & $\mathbf{+0.097 \pm .046}$ & $\mathbf{+0.0081}$ & 2.54 & 0.63 \\
-S2-GenAdapt (Static) & 0.0628 & $+0.435 \pm .056$ & $+0.0216$ & 2.48 & 0.62 \\
+SMIRK-GNM (+GenAdapt) & 0.0628 & $+0.435 \pm .056$ & $+0.0216$ & 2.48 & 0.62 \\
 \midrule
 \multicolumn{6}{l}{\emph{Tier-2 Multi-Seed \& DINOv2 Ablations on CelebA+FFHQ ($N{=}300$; FEED in text)}} \\
 \textbf{Hero (Seed 42)} & 0.0320 & $-0.079 \pm .061$ & $+0.0081$ & 2.46 & 0.49 \\
@@ -152,7 +152,7 @@ Hero (No DINOv2) & 0.0320 & $-0.132 \pm .065$ & $+0.0107$ & 2.45 & 0.47 \\
 \end{table}
 
 \subsection{Exact SMIRK (CVPR'24, Table 2) Fresh-UNet Benchmark}
-To eliminate any bias from reusing FLAME's pretrained \texttt{SmirkGenerator}, we follow SMIRK Sec.~4.2 / Table~2 verbatim: freeze each encoder, train a fresh 5-epoch UNet from \texttt{seed=42} on 4k FEED + 4k CelebA+FFHQ crops (cosine LR $10^{-3}\!\to\!10^{-4}$, $\text{L1}+0.15\text{VGG16}$), and evaluate on held-out FEED and CelebA+FFHQ val ($N{=}300$ each; Table~\ref{tab:table2}). Absolute CelebA Face L1 and AlexNet values are higher here than in Table~\ref{tab:main} because Table~\ref{tab:table2} trains a fresh 5-epoch UNet from scratch on 8k mixed crops rather than reusing SMIRK's pretrained generator. Crucially, repeating the 5-epoch UNet probe across independent runs revealed $\sim\pm 0.001$ Face L1 / $\pm 0.13$\,dB PSNR / $\pm 0.005$ AlexNet probe variance from unseeded \texttt{DataLoader(num\_workers=4)} online augmentations. Within this probe noise, both \texttt{S2-Contact100-Lap150} and \texttt{S2-GenAdapt (Static)} achieve honest \textbf{statistical reconstruction parity with SMIRK-FLAME} across FEED and CelebA+FFHQ (while adding \texttt{DynamicGradBalancer} degrades CelebA by $-0.156$\,dB, confirming static weighting is preferable). On FEED, \texttt{S2-Contact100-Lap150} consistently matches or edges out SMIRK-FLAME on Face L1, Mouth L1, and PSNR while eliminating FLAME at Stage~2 and inference.
+To eliminate any bias from reusing FLAME's pretrained \texttt{SmirkGenerator}, we follow SMIRK Sec.~4.2 / Table~2 verbatim: freeze each encoder, train a fresh 5-epoch UNet from \texttt{seed=42} on 4k FEED + 4k CelebA+FFHQ crops (cosine LR $10^{-3}\!\to\!10^{-4}$, $\text{L1}+0.15\text{VGG16}$), and evaluate on held-out FEED and CelebA+FFHQ val ($N{=}300$ each; Table~\ref{tab:table2}). Absolute CelebA Face L1 and AlexNet values are higher here than in Table~\ref{tab:main} because Table~\ref{tab:table2} trains a fresh 5-epoch UNet from scratch on 8k mixed crops rather than reusing SMIRK's pretrained generator. Crucially, repeating the 5-epoch UNet probe across independent runs revealed $\sim\pm 0.001$ Face L1 / $\pm 0.13$\,dB PSNR / $\pm 0.005$ AlexNet probe variance from unseeded \texttt{DataLoader(num\_workers=4)} online augmentations. Within this probe noise, both \texttt{SMIRK-GNM (Ours)} and \texttt{SMIRK-GNM (+GenAdapt)} achieve honest \textbf{statistical reconstruction parity with SMIRK-FLAME} across FEED and CelebA+FFHQ (while adding \texttt{DynamicGradBalancer} degrades CelebA by $-0.156$\,dB, confirming static weighting is preferable). On FEED, \texttt{SMIRK-GNM (Ours)} consistently matches or edges out SMIRK-FLAME on Face L1, Mouth L1, and PSNR while eliminating FLAME at Stage~2 and inference.
 
 \begin{table}[t]
 \centering
@@ -166,14 +166,14 @@ To eliminate any bias from reusing FLAME's pretrained \texttt{SmirkGenerator}, w
 \textbf{Model (Fresh 5-ep UNet)} & \textbf{$\Delta$Face L1 $\downarrow$} & \textbf{$\Delta$VGG $\downarrow$} & \textbf{$\Delta$Mouth L1 $\downarrow$} & \textbf{$\Delta$PSNR $\uparrow$} \\
 \midrule
 \multicolumn{5}{l}{\emph{FEED Val ($N{=}300$; FLAME ref: Face L1 0.04888, VGG 0.2940, SSIM 0.7799)}} \\
-S1-Robust & $-0.00011$ (tie) & $+0.0011$ & $-0.00029$ (tie) & $+0.106$ \\
-S2-RobustSem & $-0.00066$ & $+0.0026$ & $-0.00098$ & $\mathbf{+0.161}$ \\
-\textbf{S2-Contact100-Lap150} & $\mathbf{-0.00115}$ & $+0.0016$ & $\mathbf{-0.00253}$ & $+0.085$ \\
+Stage 1 & $-0.00011$ (tie) & $+0.0011$ & $-0.00029$ (tie) & $+0.106$ \\
+Stage 2 (No 3D Reg.) & $-0.00066$ & $+0.0026$ & $-0.00098$ & $\mathbf{+0.161}$ \\
+\textbf{SMIRK-GNM (Ours)} & $\mathbf{-0.00115}$ & $+0.0016$ & $\mathbf{-0.00253}$ & $+0.085$ \\
 \midrule
 \multicolumn{5}{l}{\emph{CelebA+FFHQ Val ($N{=}300$; FLAME ref: Face L1 0.06753, VGG 0.3475, Alex 0.6664)}} \\
-S1-Robust & $-0.00094$ & $\mathbf{+0.0002}$ (tie) & $-0.00099$ & $\mathbf{+0.111}$ \\
-S2-RobustSem & $-0.00064$ & $+0.0028$ & $-0.00059$ & $-0.017$ (tie) \\
-\textbf{S2-Contact100-Lap150} & $\mathbf{-0.00157}$ & $+0.0009$ & $\mathbf{-0.00133}$ & $+0.062$ \\
+Stage 1 & $-0.00094$ & $\mathbf{+0.0002}$ (tie) & $-0.00099$ & $\mathbf{+0.111}$ \\
+Stage 2 (No 3D Reg.) & $-0.00064$ & $+0.0028$ & $-0.00059$ & $-0.017$ (tie) \\
+\textbf{SMIRK-GNM (Ours)} & $\mathbf{-0.00157}$ & $+0.0009$ & $\mathbf{-0.00133}$ & $+0.062$ \\
 \bottomrule
 \end{tabular}
 }
@@ -200,18 +200,18 @@ To verify every core design choice rather than relying on intuition, we ran thre
 \midrule
 S2 Zero-FLAME Scratch & $-0.456 \pm .084$ & $+0.0214$ & $-0.0058$ & 0.8963 \\
 S2 Unfrozen Gen (no GAN) & $+0.517 \pm .075$ & $+0.0042$ & $-0.0128 \pm .0029$ & 0.9431 \\
-S2-Contact100-Lap150 & $+0.123 \pm .069$ & $+0.0042$ & $-0.0018 \pm .0011$ & 0.9418 \\
+SMIRK-GNM (Ours) & $+0.123 \pm .069$ & $+0.0042$ & $-0.0018 \pm .0011$ & 0.9418 \\
 \bottomrule
 \end{tabular}
 }
 \end{table}
 
 \subsection{4-Way 3D Geometric Regularization Study}
-Visual inspection of unregularized Stage~2 (\texttt{S2-RobustSem}) revealed subtle corrugated shading seams along closed/pursed lips. Our 4-way regularization study (Table~\ref{tab:reg}) traced the exact physical cause:
+Visual inspection of unregularized Stage~2 (\texttt{Stage 2 (No 3D Reg.)}) revealed subtle corrugated shading seams along closed/pursed lips. Our 4-way regularization study (Table~\ref{tab:reg}) traced the exact physical cause:
 \begin{itemize}
-    \item \textbf{Isotropic L2 (\texttt{S2-SmoothPrior}, $5{\times}10^{-3}$, 5 ep):} Smooths the seam only by shrinking all 350 regional dimensions toward neutral, crashing FEED PSNR ($-0.166$\,dB) and CelebA PSNR ($-0.301$\,dB).
-    \item \textbf{Surface Laplacian (\texttt{S2-Lap500 / 2000-Hub}, 5 ep):} Beats isotropic L2 across every metric (FEED $\Delta$PSNR $+0.002$\,dB, best FEED blind AlexNet $0.3534$), confirming frequency-selective smoothing preserves macro expressions. However, a canonical 3D diagnostic on closed-mouth validation faces exposed why the lip seam persisted: Stage~2 amplifies upper-vs-lower inner-lip depth shear $|\Delta Z|/s$ by \textbf{3.7$\times$--4.2$\times$} ($0.0030 \to 0.0111\text{--}0.0154$), which is invisible to a surface-graph Laplacian across open lip boundaries.
-    \item \textbf{Cross-Boundary Contact + Light Laplacian (\texttt{S2-Contact100-Lap150}, 10 ep):} Evaluated directly on 3D vertices across all $N{=}300$ faces (Table~\ref{tab:mesh3d}), cuts closed-lip depth shear $|\Delta Z|/s$ by \textbf{5.2$\times$--9.5$\times$} ($3.72 \to 0.71\times 10^{-3}$ FEED; $4.64 \to 0.49\times 10^{-3}$ CelebA), reduces canonical 3D contact loss \textbf{16$\times$--44$\times$}, and slashes Mesh Laplacian roughness \textbf{24\%--26\%} ($3.34 \to 2.53$ FEED; $3.49 \to 2.60$ CelebA) while holding $2.46\text{--}2.56$\,mm mean Procrustes parity to FLAME.
+    \item \textbf{Isotropic L2 (\texttt{Stage 2 (+L2 Prior)}, $5{\times}10^{-3}$, 5 ep):} Smooths the seam only by shrinking all 350 regional dimensions toward neutral, crashing FEED PSNR ($-0.166$\,dB) and CelebA PSNR ($-0.301$\,dB).
+    \item \textbf{Surface Laplacian (\texttt{Stage 2 (+Lap. 500 / Huber)}, 5 ep):} Beats isotropic L2 across every metric (FEED $\Delta$PSNR $+0.002$\,dB, best FEED blind AlexNet $0.3534$), confirming frequency-selective smoothing preserves macro expressions. However, a canonical 3D diagnostic on closed-mouth validation faces exposed why the lip seam persisted: Stage~2 amplifies upper-vs-lower inner-lip depth shear $|\Delta Z|/s$ by \textbf{3.7$\times$--4.2$\times$} ($0.0030 \to 0.0111\text{--}0.0154$), which is invisible to a surface-graph Laplacian across open lip boundaries.
+    \item \textbf{Cross-Boundary Contact + Light Laplacian (\texttt{SMIRK-GNM (Ours)}, 10 ep):} Evaluated directly on 3D vertices across all $N{=}300$ faces (Table~\ref{tab:mesh3d}), cuts closed-lip depth shear $|\Delta Z|/s$ by \textbf{5.2$\times$--9.5$\times$} ($3.72 \to 0.71\times 10^{-3}$ FEED; $4.64 \to 0.49\times 10^{-3}$ CelebA), reduces canonical 3D contact loss \textbf{16$\times$--44$\times$}, and slashes Mesh Laplacian roughness \textbf{24\%--26\%} ($3.34 \to 2.53$ FEED; $3.49 \to 2.60$ CelebA) while holding $2.46\text{--}2.56$\,mm mean Procrustes parity to FLAME.
 \end{itemize}
 
 \begin{table}[t]
@@ -225,13 +225,13 @@ Visual inspection of unregularized Stage~2 (\texttt{S2-RobustSem}) revealed subt
 \toprule
 \textbf{Split / Model} & \textbf{Mean/P95 (mm)} & \textbf{Cnt ($10^{-6}$)} & \textbf{Lip $|\Delta Z|$ ($10^{-3}$)} & \textbf{Pen.} & \textbf{Lap ($10^{-6}$)} \\
 \midrule
-FEED S1-Robust & 2.17 / 5.34 & 78.33 & 3.95 & 2.41 & \textbf{2.52} \\
-FEED S2-RobustSem & 2.57 / 5.82 & 41.59 & 3.72 & 0.66 & 3.34 \\
-\textbf{FEED S2-ContactLap} & \textbf{2.56 / 5.78} & \textbf{2.54} & \textbf{0.71} & \textbf{0.24} & 2.53 \\
+FEED Stage 1 & 2.17 / 5.34 & 78.33 & 3.95 & 2.41 & \textbf{2.52} \\
+FEED Stage 2 (No 3D Reg.) & 2.57 / 5.82 & 41.59 & 3.72 & 0.66 & 3.34 \\
+\textbf{FEED SMIRK-GNM (Ours)} & \textbf{2.56 / 5.78} & \textbf{2.54} & \textbf{0.71} & \textbf{0.24} & 2.53 \\
 \midrule
-CelebA S1-Robust & 2.12 / 5.20 & 48.57 & 3.21 & 1.41 & 2.86 \\
-CelebA S2-RobustSem & 2.46 / 5.56 & 44.08 & 4.64 & 0.19 & 3.49 \\
-\textbf{CelebA S2-ContactLap} & \textbf{2.46 / 5.51} & \textbf{0.99} & \textbf{0.49} & \textbf{0.04} & \textbf{2.60} \\
+CelebA Stage 1 & 2.12 / 5.20 & 48.57 & 3.21 & 1.41 & 2.86 \\
+CelebA Stage 2 (No 3D Reg.) & 2.46 / 5.56 & 44.08 & 4.64 & 0.19 & 3.49 \\
+\textbf{CelebA SMIRK-GNM (Ours)} & \textbf{2.46 / 5.51} & \textbf{0.99} & \textbf{0.49} & \textbf{0.04} & \textbf{2.60} \\
 \bottomrule
 \end{tabular}
 }
@@ -248,7 +248,7 @@ CelebA S2-RobustSem & 2.46 / 5.56 & 44.08 & 4.64 & 0.19 & 3.49 \\
 \toprule
 \textbf{Regularizer} & \textbf{FEED $\Delta$PSNR} & \textbf{FEED NME} & \textbf{CelebA $\Delta$PSNR} & \textbf{CelebA Alex} \\
 \midrule
-None (\texttt{S2-RobustSem}, 10ep) & $+0.188$ & 0.0469 & $-0.035$ & 0.4139 \\
+None (\texttt{Stage 2 (No 3D Reg.)}, 10ep) & $+0.188$ & 0.0469 & $-0.035$ & 0.4139 \\
 Isotropic L2 ($5\text{e-}3$, 5ep) & $-0.166$ & 0.0623 & $-0.301$ & 0.4232 \\
 Surface Lap ($w{=}500$, 5ep) & $-0.002$ & 0.0508 & $-0.179$ & 0.4176 \\
 Surface Lap+Hub ($w{=}2000$, 5ep) & $+0.002$ & 0.0515 & $-0.240$ & 0.4173 \\
@@ -304,7 +304,7 @@ SMIRK-FLAME (baseline) & 1.992 & 2.401 & 0.950 & 3.706 & 0.671 & 0.839 \\
 \begin{figure*}[t]
 \centering
 \includegraphics[width=0.96\linewidth]{../../../report_figures/fig1_pareto_2d_vs_3d.pdf}
-\caption{\textbf{2D Expressiveness vs.\ 3D Lip-Contact Cleanliness and Ablation Trade-off (FEED Val, $N{=}300$).} \texttt{Hero (Contact+Lap)} sits on the lower-left Pareto frontier, cutting closed-lip depth shear $5.2\times$ and Mesh Laplacian $24\%$ relative to \texttt{S2-RobustSem} while preserving tight 2D landmark alignment.}
+\caption{\textbf{2D Expressiveness vs.\ 3D Lip-Contact Cleanliness and Ablation Trade-off (FEED Val, $N{=}300$).} \texttt{Hero (Contact+Lap)} sits on the lower-left Pareto frontier, cutting closed-lip depth shear $5.2\times$ and Mesh Laplacian $24\%$ relative to \texttt{Stage 2 (No 3D Reg.)} while preserving tight 2D landmark alignment.}
 \label{fig:pareto}
 \end{figure*}
 
@@ -323,7 +323,7 @@ SMIRK-FLAME (baseline) & 1.992 & 2.401 & 0.950 & 3.706 & 0.671 & 0.839 \\
 \end{figure*}
 
 \subsection{Temporal Video Stability \& Expression Transfer}
-On the in-the-wild \texttt{dafoe.mp4} benchmark (99 valid frames, 30\,fps; Table~\ref{tab:video}), \texttt{S2-ContactLap} matches SMIRK-FLAME's temporal clay smoothness (Render $\Delta$L1 $0.03358$ vs.\ $0.03329$) and stays within $2.7\%$ on IOD-normalized landmark acceleration (dominated by shared per-frame MediaPipe crop-box jitter), while running faster ($22.20$ vs.\ $22.68$\,ms/frame) and visibly removing pursed-lip corrugation on $f{=}65$ (Fig.~\ref{fig:dafoe}). Figure~\ref{fig:transfer} further demonstrates clean $4\times 4$ identity--expression disentanglement across both 3D clay and frozen-translator neural renders.
+On the in-the-wild \texttt{dafoe.mp4} benchmark (99 valid frames, 30\,fps; Table~\ref{tab:video}), \texttt{SMIRK-GNM (Ours)} matches SMIRK-FLAME's temporal clay smoothness (Render $\Delta$L1 $0.03358$ vs.\ $0.03329$) and stays within $2.7\%$ on IOD-normalized landmark acceleration (dominated by shared per-frame MediaPipe crop-box jitter), while running faster ($22.20$ vs.\ $22.68$\,ms/frame) and visibly removing pursed-lip corrugation on $f{=}65$ (Fig.~\ref{fig:dafoe}). Figure~\ref{fig:transfer} further demonstrates clean $4\times 4$ identity--expression disentanglement across both 3D clay and frozen-translator neural renders.
 
 \begin{table}[t]
 \centering
@@ -337,9 +337,9 @@ On the in-the-wild \texttt{dafoe.mp4} benchmark (99 valid frames, 30\,fps; Table
 \textbf{Model} & \textbf{Inner Jitter $\downarrow$} & \textbf{Mouth Jitter $\downarrow$} & \textbf{Render $\Delta$L1 $\downarrow$} & \textbf{ms/fr} \\
 \midrule
 SMIRK-FLAME & 0.04536 & 0.05162 & 0.03329 & 22.68 \\
-S1-Robust & \textbf{0.04425} & \textbf{0.04974} & \textbf{0.03225} & 22.46 \\
-S2-RobustSem & 0.04553 & 0.05247 & 0.03348 & \textbf{21.86} \\
-\textbf{S2-ContactLap} & 0.04658 & 0.05391 & 0.03358 & 22.20 \\
+Stage 1 & \textbf{0.04425} & \textbf{0.04974} & \textbf{0.03225} & 22.46 \\
+Stage 2 (No 3D Reg.) & 0.04553 & 0.05247 & 0.03348 & \textbf{21.86} \\
+\textbf{SMIRK-GNM (Ours)} & 0.04658 & 0.05391 & 0.03358 & 22.20 \\
 \bottomrule
 \end{tabular}
 }
@@ -348,14 +348,14 @@ S2-RobustSem & 0.04553 & 0.05247 & 0.03348 & \textbf{21.86} \\
 \begin{figure}[t]
 \centering
 \includegraphics[width=\linewidth]{../results/research_exp/dafoe_final_compare_keyframes.png}
-\caption{\textbf{In-the-wild video keyframes (\texttt{dafoe.mp4}).} On $f{=}65$ (tense pursed scowl), \texttt{S2-ContactLap} preserves Stage~2's deep brow furrow and pursed lips while smoothing the lip corrugation visible in \texttt{S2-RobustSem}.}
+\caption{\textbf{In-the-wild video keyframes (\texttt{dafoe.mp4}).} On $f{=}65$ (tense pursed scowl), \texttt{SMIRK-GNM (Ours)} preserves Stage~2's deep brow furrow and pursed lips while smoothing the lip corrugation visible in \texttt{Stage 2 (No 3D Reg.)}.}
 \label{fig:dafoe}
 \end{figure}
 
 \begin{figure*}[t]
 \centering
 \includegraphics[width=0.92\linewidth]{../results/cv_upgrade/ablation_progression_clay_boxes.png}
-\caption{\textbf{Stage~1 $\to$ Stage~2 Ablation Progression on Identical Identities.} Eight unseen faces (2 OOD, 3 FEED val, 3 CelebA+FFHQ val) across \texttt{SMIRK-FLAME}, \texttt{Head-Only}, \texttt{S1-5k}, \texttt{S1-20k}, \texttt{S1-Expr}, \texttt{S1-Robust}, \texttt{S2-Brow}, and \texttt{S2-RobustSem}. Cyan boxes highlight brow/upper-face gains; orange boxes highlight lip/lower-face gains.}
+\caption{\textbf{Stage~1 $\to$ Stage~2 Ablation Progression on Identical Identities.} Four unseen faces (2 OOD, 3 FEED val, 3 CelebA+FFHQ val) across \texttt{SMIRK-FLAME}, \texttt{Head-Only}, \texttt{S1-5k}, \texttt{S1-20k}, \texttt{S1-Expr}, \texttt{Stage 1}, \texttt{S2-Brow}, and \texttt{Stage 2 (No 3D Reg.)}. Cyan boxes highlight brow/upper-face gains; orange boxes highlight lip/lower-face gains.}
 \label{fig:ablation_boxes}
 \end{figure*}
 
@@ -364,12 +364,12 @@ S2-RobustSem & 0.04553 & 0.05247 & 0.03348 & \textbf{21.86} \\
 \begin{subfigure}[t]{0.49\linewidth}
     \centering
     \includegraphics[width=\linewidth]{../results/research_exp/contact_stage2_clay_compare.png}
-    \caption{8-face OOD, FEED, and in-the-wild clay comparison across Stage~1 and Stage~2 regularization models (continuing Fig.~\ref{fig:ablation_boxes} through \texttt{S2-Contact100-Lap150}).}
+    \caption{5-face OOD, FEED, and in-the-wild clay comparison across Stage~1 and Stage~2 regularization models (continuing Fig.~\ref{fig:ablation_boxes} through \texttt{SMIRK-GNM (Ours)}).}
 \end{subfigure}\hfill
 \begin{subfigure}[t]{0.49\linewidth}
     \centering
     \includegraphics[width=\linewidth]{../results/research_exp/transfer_final_4x4_recon.png}
-    \caption{$4\times 4$ Identity (rows) $\times$ Expression (cols) neural transfer with \texttt{S2-Contact100-Lap150} and frozen \texttt{SmirkGenerator}.}
+    \caption{$4\times 4$ Identity (rows) $\times$ Expression (cols) neural transfer with \texttt{SMIRK-GNM (Ours)} and frozen \texttt{SmirkGenerator}.}
     \label{fig:transfer}
 \end{subfigure}
 \caption{\textbf{Final Regularization Clay Comparison and Cross-Identity Expression Transfer.}}
@@ -394,5 +394,50 @@ We demonstrated that FLAME can be replaced by Apache-2.0 Google GNM inside SMIRK
 \bibitem{karras2019ffhq} T.\ Karras, S.\ Laine, and T.\ Aila. ``A Style-Based Generator Architecture for Generative Adversarial Networks.'' \emph{CVPR}, 2019.
 \bibitem{feed2024} FEED: Facial Expression Evaluation Dataset (subject-grouped expressive video corpus).
 \end{thebibliography}
+
+
+\clearpage
+\appendix
+\section{Reproducibility \& Full Qualitative Grids}
+
+Table~\ref{tab:app_runmap} maps every human-readable model name used throughout the main paper and figures to its exact repository checkpoint/run identifier for 1-to-1 reproducibility. Figs.~\ref{fig:app_ablation_full} and~\ref{fig:app_contact_full} present the complete 8-identity qualitative clay grids across all intermediate Stage~1 and Stage~2 ablation checkpoints summarized in Figs.~\ref{fig:ablation_boxes} and~\ref{fig:qual}.
+
+\begin{table}[h!]
+\centering
+\caption{\textbf{Model Display Name to Repository Run-ID Mapping.} Exact correspondence between paper names and checkpoint directories in our codebase.}
+\label{tab:app_runmap}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Paper Name} & \textbf{Repository Run ID} & \textbf{Key Configuration} \\
+\midrule
+SMIRK-FLAME (ref) & \texttt{SMIRK\_em1.pt} & Pretrained FLAME baseline (5,023 verts) \\
+Stage 1 (5k) & \texttt{stage1\_teacher\_5k} & Teacher distillation, 5k FEED+CelebA \\
+Stage 1 (20k) & \texttt{stage1\_teacher\_20k} & Teacher distillation, 20k CelebA+FFHQ \\
+Stage 1 (15 ep) & \texttt{stage1\_teacher\_robust\_aug} & Full Stage~1 distillation, 15 ep, robust augs \\
+Stage 2 (No 3D Reg.) & \texttt{stage2\_from\_s1robust\_semantic} & Zero-FLAME RGB + MP + VGG + DINOv2 (10 ep) \\
+Stage 2 (+L2 Prior) & \texttt{stage2\_smooth\_prior} & + isotropic L2 expr prior ($5{\times}10^{-3}$, 5 ep) \\
+Stage 2 (+Lap. 500 / Huber) & \texttt{stage2\_laplacian\_w500 / w2000\_huber} & + canonical surface Laplacian (5 ep) \\
+Stage 2 (+Contact) & \texttt{stage2\_contact\_w100} & + canonical 3D lip/eye contact ($w{=}100$, 10 ep) \\
+\textbf{SMIRK-GNM (Ours)} & \texttt{stage2\_contact\_w100\_lap150\_10ep} & \textbf{Locked hero ($w_{\text{contact}}{=}100, w_{\text{lap}}{=}150$, 10 ep)} \\
+SMIRK-GNM (+GenAdapt) & \texttt{stage2\_gnm\_gen\_adapted\_static\_10ep} & 1-factor unfrozen generator ablation (10 ep) \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\begin{figure*}[p]
+\centering
+\includegraphics[width=\linewidth]{../results/cv_upgrade/ablation_progression_full_appendix.png}
+\caption{\textbf{Full 8-Face, 9-Stage Ablation Progression (Appendix).} Complete qualitative comparison across all 8 identities (OOD, unseen FEED, and in-the-wild) from \texttt{SMIRK-FLAME} through \texttt{Head-Only}, \texttt{Stage~1 (5k/20k/+Expr/Full)}, and \texttt{Stage~2 (+Brow/No 3D Reg.)}.}
+\label{fig:app_ablation_full}
+\end{figure*}
+
+\begin{figure*}[p]
+\centering
+\includegraphics[width=0.90\linewidth]{../results/research_exp/contact_stage2_full_appendix.png}
+\caption{\textbf{Full 8-Face, 6-Column Stage~2 Regularization Comparison (Appendix).} Complete clay comparison across all 8 identities showing the progression from \texttt{SMIRK-FLAME} and \texttt{Stage~1} through \texttt{Stage~2 (No 3D Reg.)}, \texttt{Stage~2 (+Contact)}, and \texttt{SMIRK-GNM (Ours)}.}
+\label{fig:app_contact_full}
+\end{figure*}
 
 \end{document}

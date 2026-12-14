@@ -417,11 +417,13 @@ def _collect_historical_runs(repo_root: Path) -> Dict[str, Dict[str, Any]]:
         'stage2_contact_w100_lap150_10ep': [
             results_root / 'research_exp' / 'val_contact_w100_lap150_ep10.png',
             results_root / 'research_exp' / 'contact_stage2_clay_compare.png',
+            results_root / 'research_exp' / 'contact_stage2_full_appendix.png',
             results_root / 'research_exp' / 'dafoe_final_compare_keyframes.png',
             results_root / 'research_exp' / 'transfer_final_4x4_clay.png',
             results_root / 'research_exp' / 'transfer_final_4x4_recon.png',
             results_root / 'research_exp' / 'michael_basis_ceiling.png',
             results_root / 'cv_upgrade' / 'ablation_progression_clay_boxes.png',
+            results_root / 'cv_upgrade' / 'ablation_progression_full_appendix.png',
             results_root / 'cv_upgrade' / 'ablation_progression_clay_clean.png',
             results_root / 'cv_upgrade' / 'final_comparison_gallery.png',
         ],
