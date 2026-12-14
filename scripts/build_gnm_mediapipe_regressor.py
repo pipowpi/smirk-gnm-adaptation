@@ -87,7 +87,7 @@ def _rasterize_neutral_gnm(
     device: torch.device,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, torch.Tensor]:
     """Rasterize neutral GNM hockey_mask at ``render_size`` and return clay RGB + fragments."""
-    from pytorch3d.renderer import MeshRasterizer, RasterizationSettings
+    from pytorch3d.renderer.mesh.rasterizer import rasterize_meshes
     from pytorch3d.structures import Meshes
     from src.renderer.util import batch_orth_proj, face_vertices, vertex_normals
 
@@ -104,16 +104,15 @@ def _rasterize_neutral_gnm(
     mesh_verts[..., :2] = -mesh_verts[..., :2]
     mesh_verts[..., 2] = mesh_verts[..., 2] + 10.0
 
-    raster_settings = RasterizationSettings(
+    pix_to_face_t, _, bary_t, _ = rasterize_meshes(
+        Meshes(verts=mesh_verts, faces=faces),
         image_size=render_size,
         blur_radius=0.0,
         faces_per_pixel=1,
         cull_backfaces=False,
     )
-    rasterizer = MeshRasterizer(raster_settings=raster_settings)
-    fragments = rasterizer(Meshes(verts=mesh_verts, faces=faces))
-    pix_to_face = fragments.pix_to_face[0, :, :, 0].detach().cpu().numpy()  # (H, W)
-    bary = fragments.bary_coords[0, :, :, 0, :].detach().cpu().numpy()  # (H, W, 3)
+    pix_to_face = pix_to_face_t[0, :, :, 0].detach().cpu().numpy()  # (H, W)
+    bary = bary_t[0, :, :, 0, :].detach().cpu().numpy()  # (H, W, 3)
 
     # Render clean shaded clay + a warm contrast-tinted variant for reliable MediaPipe detection.
     normals = vertex_normals(verts_hm, faces)
