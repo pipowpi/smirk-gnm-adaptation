@@ -51,6 +51,7 @@ from smirk_gnm.losses import (
     build_midface_roi_mask_batch,
     build_mouth_roi_mask_batch,
     build_uniform_laplacian_edges,
+    compute_spectral_expression_weights,
     contact_geometry_loss,
     crop_and_resize_midface_roi,
     default_landmark_weights,
@@ -161,6 +162,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--cycle-bank', type=Path, default=default_cycle_bank, help='Optional fixed GNM expression template bank (.pt) from build_expression_bank.py')
     parser.add_argument('--stage1-anchor-weight', type=float, default=default_anchor, help='Weight for zero-FLAME Stage 1 identity/camera anchor MSE in Stage 2')
     parser.add_argument('--expr-prior-weight', type=float, default=cfg.get('expr_prior_weight', 3e-5), help='Gaussian L2 prior weight on GNM expression coefficients (default 3e-5; raise to ~5e-3 to regularize 350-dim Stage 2)')
+    parser.add_argument('--spectral-expr-prior-power', type=float, default=cfg.get('spectral_expr_prior_power', 0.0), help='Graph-Fourier spectral weighting power for GNM expression basis prior (0.0 = flat L2; e.g. 1.5 damps high-frequency tail modes in basis space)')
     parser.add_argument('--detail-huber-beta', type=float, default=cfg.get('detail_huber_beta', 0.0), help='If > 0, use L2-calibrated Smooth-L1 (Huber) beta in NDC for Stage 2 lip/eye and scrunch detail losses (e.g. 0.02)')
     parser.add_argument('--laplacian-weight', type=float, default=cfg.get('laplacian_weight', 0.0), help='Weight for mesh-space discrete Laplacian smoothness ||L ΔV||^2 on canonical expression displacement (e.g. 500.0 or 1500.0)')
     parser.add_argument('--lip-laplacian-boost', type=float, default=cfg.get('lip_laplacian_boost', 1.0), help='Multiplier boosting canonical Laplacian smoothness selectively on GNM upper_lip_region + lower_lip_region (default 1.0 = uniform; e.g. 8.0)')
@@ -294,6 +296,7 @@ def compute_batch_losses(
     anchor_encoder: Optional[torch.nn.Module] = None,
     stage1_anchor_weight: float = 0.0,
     expr_prior_weight: float = 3e-5,
+    expr_dim_weights: Optional[torch.Tensor] = None,
     detail_huber_beta: float = 0.0,
     laplacian_weight: float = 0.0,
     laplacian_buffers: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, float, Optional[torch.Tensor]]] = None,
@@ -357,6 +360,7 @@ def compute_batch_losses(
         params['rotations'],
         encoder.head_joint,
         expression_weight=expr_prior_weight,
+        expression_dim_weights=expr_dim_weights,
     )
     laplacian_loss = images.new_zeros(())
     contact_loss = images.new_zeros(())
@@ -686,26 +690,71 @@ def main() -> None:
     neutral_face = gnm.template_vertex_positions.detach()[gnm_renderer.vertex_ids]
     face_scale = float((neutral_face.amax(dim=0) - neutral_face.amin(dim=0))[:2].max().item())
     laplacian_buffers: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, float, Optional[torch.Tensor]]] = None
-    if args.laplacian_weight > 0.0:
+    spectral_expr_weights: Optional[torch.Tensor] = None
+    if args.laplacian_weight > 0.0 or args.spectral_expr_prior_power > 0.0:
         lap_src, lap_dst, lap_inv_deg = build_uniform_laplacian_edges(
             gnm_renderer.faces, num_vertices=int(gnm_renderer.vertex_ids.numel())
         )
-        lap_v_weights: Optional[torch.Tensor] = None
-        if args.lip_laplacian_boost > 1.0:
-            upper_lip = get_vertex_group_tensor(gnm, 'upper_lip_region').to(device) > 0.5
-            lower_lip = get_vertex_group_tensor(gnm, 'lower_lip_region').to(device) > 0.5
-            lip_mask_hm = (upper_lip | lower_lip)[gnm_renderer.vertex_ids]
-            lap_v_weights = torch.where(
-                lip_mask_hm,
-                torch.full_like(lap_inv_deg, float(args.lip_laplacian_boost)),
-                torch.ones_like(lap_inv_deg),
-            )
+        if args.laplacian_weight > 0.0:
+            lap_v_weights: Optional[torch.Tensor] = None
+            if args.lip_laplacian_boost > 1.0:
+                upper_lip = get_vertex_group_tensor(gnm, 'upper_lip_region').to(device) > 0.5
+                lower_lip = get_vertex_group_tensor(gnm, 'lower_lip_region').to(device) > 0.5
+                lip_mask_hm = (upper_lip | lower_lip)[gnm_renderer.vertex_ids]
+                lap_v_weights = torch.where(
+                    lip_mask_hm,
+                    torch.full_like(lap_inv_deg, float(args.lip_laplacian_boost)),
+                    torch.ones_like(lap_inv_deg),
+                )
+                print(
+                    f'Enabled lip-weighted Laplacian boost ({args.lip_laplacian_boost:g}x on '
+                    f'{int(lip_mask_hm.sum().item())}/{int(lip_mask_hm.numel())} hockey_mask lip vertices)',
+                    flush=True,
+                )
+            laplacian_buffers = (lap_src, lap_dst, lap_inv_deg, face_scale, lap_v_weights)
+        if args.spectral_expr_prior_power > 0.0:
+            with torch.no_grad():
+                e_dim = int(gnm.expression_dim)
+                eye_expr = torch.eye(e_dim, device=device, dtype=torch.float32)
+                zero_id_1 = torch.zeros((1, int(gnm.identity_dim)), device=device, dtype=torch.float32)
+                zero_expr_1 = torch.zeros((1, e_dim), device=device, dtype=torch.float32)
+                zero_rot_1 = torch.zeros((1, int(gnm.num_joints), 3), device=device, dtype=torch.float32)
+                zero_tr_1 = torch.zeros((1, 3), device=device, dtype=torch.float32)
+                neut_verts, _ = gnm.vertices_and_landmarks(
+                    landmark_type,
+                    identity=zero_id_1,
+                    expression=zero_expr_1,
+                    rotations=zero_rot_1,
+                    translation=zero_tr_1,
+                )
+                neut_hm = neut_verts[:, gnm_renderer.vertex_ids]
+                basis_chunks = []
+                for start in range(0, e_dim, 64):
+                    end = min(e_dim, start + 64)
+                    c_len = end - start
+                    c_verts, _ = gnm.vertices_and_landmarks(
+                        landmark_type,
+                        identity=zero_id_1.expand(c_len, -1),
+                        expression=eye_expr[start:end],
+                        rotations=zero_rot_1.expand(c_len, -1, -1),
+                        translation=zero_tr_1.expand(c_len, -1),
+                    )
+                    basis_chunks.append(c_verts[:, gnm_renderer.vertex_ids] - neut_hm)
+                basis_disp = torch.cat(basis_chunks, dim=0)
+                spectral_expr_weights = compute_spectral_expression_weights(
+                    basis_disp,
+                    lap_src,
+                    lap_dst,
+                    lap_inv_deg,
+                    power=args.spectral_expr_prior_power,
+                )
             print(
-                f'Enabled lip-weighted Laplacian boost ({args.lip_laplacian_boost:g}x on '
-                f'{int(lip_mask_hm.sum().item())}/{int(lip_mask_hm.numel())} hockey_mask lip vertices)',
+                f'Enabled Graph-Fourier spectral expression prior (power={args.spectral_expr_prior_power:g}, '
+                f'min={float(spectral_expr_weights.min()):.2f}, '
+                f'median={float(spectral_expr_weights.median()):.2f}, '
+                f'max={float(spectral_expr_weights.max()):.2f})',
                 flush=True,
             )
-        laplacian_buffers = (lap_src, lap_dst, lap_inv_deg, face_scale, lap_v_weights)
 
     encoder = GNMEncoder(
         gnm, initial_camera, restrict_facial_dims=not args.full_dims
@@ -922,6 +971,7 @@ def main() -> None:
         'cycle_bank': str(args.cycle_bank.resolve()) if (args.cycle_bank is not None and args.cycle_weight > 0.0) else None,
         'stage1_anchor_weight': args.stage1_anchor_weight,
         'expr_prior_weight': args.expr_prior_weight,
+        'spectral_expr_prior_power': args.spectral_expr_prior_power,
         'detail_huber_beta': args.detail_huber_beta,
         'laplacian_weight': args.laplacian_weight,
         'lip_laplacian_boost': args.lip_laplacian_boost,
@@ -1167,6 +1217,7 @@ def main() -> None:
                 anchor_encoder=anchor_encoder,
                 stage1_anchor_weight=args.stage1_anchor_weight,
                 expr_prior_weight=args.expr_prior_weight,
+                expr_dim_weights=spectral_expr_weights,
                 detail_huber_beta=args.detail_huber_beta,
                 laplacian_weight=args.laplacian_weight,
                 laplacian_buffers=laplacian_buffers,
@@ -1261,6 +1312,7 @@ def main() -> None:
                     anchor_encoder=anchor_encoder,
                     stage1_anchor_weight=args.stage1_anchor_weight,
                     expr_prior_weight=args.expr_prior_weight,
+                    expr_dim_weights=spectral_expr_weights,
                     detail_huber_beta=args.detail_huber_beta,
                     laplacian_weight=args.laplacian_weight,
                     laplacian_buffers=laplacian_buffers,
@@ -1325,6 +1377,7 @@ def main() -> None:
                         anchor_encoder=anchor_encoder,
                         stage1_anchor_weight=args.stage1_anchor_weight,
                         expr_prior_weight=args.expr_prior_weight,
+                        expr_dim_weights=spectral_expr_weights,
                         detail_huber_beta=args.detail_huber_beta,
                         laplacian_weight=args.laplacian_weight,
                         laplacian_buffers=laplacian_buffers,

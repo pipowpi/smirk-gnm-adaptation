@@ -286,14 +286,65 @@ def gnm_parameter_prior(
     identity_weight: float = 3e-5,
     expression_weight: float = 3e-5,
     rotation_weight: float = 1e-3,
+    expression_dim_weights: Optional[Tensor] = None,
 ) -> Tensor:
-    """L2 regularization keeping predicted GNM coefficients and head pose well-conditioned."""
+    """L2 regularization keeping predicted GNM coefficients and head pose well-conditioned.
+
+    When ``expression_dim_weights`` ``(E,)`` is supplied (e.g. from
+    :func:`compute_spectral_expression_weights`), applies a spectral/Mahalanobis
+    weighted penalty that leaves smooth global modes unconstrained while damping
+    high-frequency local corrugation modes in basis space.
+    """
     head_rot = rotations[:, head_joint]
+    if expression_dim_weights is not None:
+        expr_term = (
+            expression.square() * expression_dim_weights.to(expression.dtype).view(1, -1)
+        ).mean()
+    else:
+        expr_term = expression.square().mean()
     return (
         identity_weight * identity.square().mean()
-        + expression_weight * expression.square().mean()
+        + expression_weight * expr_term
         + rotation_weight * head_rot.square().mean()
     )
+
+
+def compute_spectral_expression_weights(
+    basis_displacements: Tensor,
+    src_idx: Tensor,
+    dst_idx: Tensor,
+    inv_deg: Tensor,
+    power: float = 1.5,
+    min_weight: float = 0.25,
+    max_weight: float = 25.0,
+) -> Tensor:
+    """Compute Graph-Fourier spectral prior weights for each 3DMM expression basis mode.
+
+    Measures each basis mode's intrinsic spatial roughness via the discrete
+    Laplacian Rayleigh quotient ``rho_k = ||L B_k||_F^2 / ||B_k||_F^2`` on the
+    active mesh, normalized by the median across active modes and raised to
+    ``power``. Smooth global modes (jaw, frown, smile, brow furrow) receive low
+    weights while high-frequency local tail modes receive strong damping.
+    """
+    if basis_displacements.ndim != 3 or basis_displacements.shape[-1] != 3:
+        raise ValueError(
+            f'Expected basis_displacements of shape (E, V, 3), got {tuple(basis_displacements.shape)}'
+        )
+    neighbor_sum = torch.zeros_like(basis_displacements)
+    neighbor_sum.index_add_(1, src_idx, basis_displacements[:, dst_idx])
+    lap = basis_displacements - neighbor_sum * inv_deg.view(1, -1, 1)
+    active = (inv_deg > 0).to(basis_displacements.dtype).view(1, -1, 1)
+
+    lap_energy = (lap * active).square().sum(dim=(1, 2))
+    disp_energy = (basis_displacements * active).square().sum(dim=(1, 2))
+    valid = disp_energy > 1e-12
+    if not bool(valid.any()):
+        return torch.ones(basis_displacements.shape[0], dtype=basis_displacements.dtype, device=basis_displacements.device)
+
+    rayleigh = torch.where(valid, lap_energy / disp_energy.clamp_min(1e-12), torch.zeros_like(disp_energy))
+    median_rho = rayleigh[valid].median().clamp_min(1e-12)
+    raw_weights = (rayleigh / median_rho).pow(float(power)).clamp(min=float(min_weight), max=float(max_weight))
+    return torch.where(valid, raw_weights, torch.ones_like(raw_weights)).detach()
 
 
 def build_uniform_laplacian_edges(
