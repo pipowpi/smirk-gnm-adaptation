@@ -742,6 +742,13 @@ class Sapiens2FeatureLoss(nn.Module):
 
     def forward(self, pred: Tensor, target: Tensor, mask: Optional[Tensor] = None) -> Tensor:
         """Compute Sapiens2 cosine feature distance on ``(B, 3, H, W)`` images in ``[0, 1]``."""
+        orig_device = pred.device
+        loss_device = self.mean.device
+        if pred.device != loss_device:
+            pred = pred.to(loss_device)
+            target = target.to(loss_device)
+            if mask is not None:
+                mask = mask.to(loss_device)
         if mask is not None:
             pred = pred * mask + target * (1.0 - mask)
         if pred.shape[-2:] != (self.img_size, self.img_size):
@@ -756,9 +763,10 @@ class Sapiens2FeatureLoss(nn.Module):
                 feat_pred = self._extract_feature_tensor(self.backbone(x_pred))
                 with torch.no_grad():
                     feat_target = self._extract_feature_tensor(self.backbone(x_target))
-            return self._cosine_feature_distance(feat_pred.float(), feat_target.float())
-
-        feat_pred = self._extract_feature_tensor(self.backbone(x_pred))
-        with torch.no_grad():
-            feat_target = self._extract_feature_tensor(self.backbone(x_target))
-        return self._cosine_feature_distance(feat_pred, feat_target)
+            dist = self._cosine_feature_distance(feat_pred.float(), feat_target.float())
+        else:
+            feat_pred = self._extract_feature_tensor(self.backbone(x_pred))
+            with torch.no_grad():
+                feat_target = self._extract_feature_tensor(self.backbone(x_target))
+            dist = self._cosine_feature_distance(feat_pred, feat_target)
+        return dist.to(orig_device) if dist.device != orig_device else dist

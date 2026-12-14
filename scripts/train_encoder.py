@@ -130,6 +130,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--sapiens2-checkpoint', type=Path, default=Path(cfg['sapiens2_checkpoint']) if cfg.get('sapiens2_checkpoint') else None, help='Path to local Sapiens2 .safetensors or .pt checkpoint')
     parser.add_argument('--sapiens2-code-path', type=Path, default=Path(cfg['sapiens2_code_path']) if cfg.get('sapiens2_code_path') else None, help='Optional path to standalone sapiens2.py (defaults to sibling of --sapiens2-checkpoint)')
     parser.add_argument('--sapiens2-img-size', type=int, default=cfg.get('sapiens2_img_size', 224), help='Input resolution for Sapiens2FeatureLoss (multiple of 16, default 224)')
+    parser.add_argument('--sapiens2-device', type=str, default=cfg.get('sapiens2_device', None), help='Optional separate device for frozen Sapiens2FeatureLoss (e.g. cuda:1 with CUDA_VISIBLE_DEVICES=2,3)')
     parser.add_argument('--epochs', type=int, default=cfg.get('epochs', 15))
     parser.add_argument('--batch-size', type=int, default=cfg.get('batch_size', 16))
     parser.add_argument('--num-workers', type=int, default=cfg.get('num_workers', 4))
@@ -694,15 +695,16 @@ def main() -> None:
     if args.sapiens2_weight > 0.0 or args.sapiens2_roi_weight > 0.0:
         if args.sapiens2_checkpoint is None:
             raise ValueError('--sapiens2-checkpoint is required when --sapiens2-weight or --sapiens2-roi-weight > 0')
+        sap2_device = torch.device(args.sapiens2_device) if args.sapiens2_device else device
         sapiens2_loss_fn = Sapiens2FeatureLoss(
             checkpoint_path=args.sapiens2_checkpoint.resolve(),
             arch=args.sapiens2_arch,
             code_path=args.sapiens2_code_path.resolve() if args.sapiens2_code_path is not None else None,
             img_size=args.sapiens2_img_size,
-        ).to(device).eval()
+        ).to(sap2_device).eval()
         print(
-            f'Loaded frozen Sapiens2FeatureLoss ({args.sapiens2_arch}, img_size={args.sapiens2_img_size}) '
-            f'from {args.sapiens2_checkpoint}',
+            f'Loaded frozen Sapiens2FeatureLoss ({args.sapiens2_arch}, img_size={args.sapiens2_img_size}, '
+            f'device={sap2_device}) from {args.sapiens2_checkpoint}',
             flush=True,
         )
 
