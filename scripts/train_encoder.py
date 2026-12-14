@@ -41,6 +41,7 @@ from smirk_gnm.dataset import (
 from smirk_gnm.clay_adapter import ClayAdapter
 from smirk_gnm.env import git_metadata, resolve_project_paths
 from smirk_gnm.geometry import get_vertex_group_tensor
+from smirk_gnm.mediapipe_regressor import BarycentricLandmarkRegressor
 from smirk_gnm.losses import (
     DINOv2SemanticLoss,
     DynamicGradBalancer,
@@ -152,6 +153,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--roi-semantic-weight', type=float, default=cfg.get('roi_semantic_weight', 0.0), help='Weight for zoomed nose+mouth midface ROI DINOv2 semantic loss')
     parser.add_argument('--roi-crop-size', type=int, default=cfg.get('roi_crop_size', 112), help='Upsampled size for zoomed midface ROI losses (multiple of 14 for DINOv2, default 112)')
     parser.add_argument('--zero-hint-midface', action='store_true', default=cfg.get('zero_hint_midface', False), help='Suppress sparse RGB hint pixels inside nose+mouth midface ROI during training')
+    parser.add_argument('--mediapipe-regressor', type=Path, default=Path(cfg['mediapipe_regressor']) if cfg.get('mediapipe_regressor') else None, help='Optional native GNM MediaPipe-68 barycentric regressor (.npz) eliminating MediaPipe-to-iBUG68 topology mismatch')
+    parser.add_argument('--mediapipe-brow-weight', type=float, default=cfg.get('mediapipe_brow_weight', 1.0), help='Landmark weight for topology-aligned brows (17..26) when --mediapipe-regressor is enabled (default 1.0)')
     parser.add_argument('--selfsup-lm-weight', type=float, default=cfg.get('selfsup_lm_weight', 2.0), help='Weight for MediaPipe inner-face 2D landmark MSE in Stage 2')
     parser.add_argument('--selfsup-lip-weight', type=float, default=cfg.get('selfsup_lip_weight', 3.0), help='Weight for MediaPipe lip/eye detail loss in Stage 2')
     parser.add_argument('--brow-detail-weight', type=float, default=cfg.get('brow_detail_weight', 0.0), help='Weight for translation-invariant brow furrow/tilt detail loss')
@@ -315,6 +318,7 @@ def compute_batch_losses(
     generator_anchor_params: Optional[Dict[str, torch.Tensor]] = None,
     generator_anchor_weight: float = 0.0,
     freeze_encoder: bool = False,
+    mp_regressor: Optional[torch.nn.Module] = None,
     teacher_encoder: Optional[torch.nn.Module] = None,
     flame: Optional[torch.nn.Module] = None,
     flame_renderer: Optional[torch.nn.Module] = None,
@@ -331,7 +335,8 @@ def compute_batch_losses(
         params = encoder(encoder_images)
         gnm_inputs = {key: val for key, val in params.items() if key != 'camera'}
         vertices, landmarks_3d = gnm.vertices_and_landmarks(landmark_type, **gnm_inputs)
-        gnm_out = gnm_renderer(vertices, params['camera'], landmarks=landmarks_3d)
+        render_landmarks_3d = mp_regressor(vertices) if (stage == 'selfsup' and mp_regressor is not None) else landmarks_3d
+        gnm_out = gnm_renderer(vertices, params['camera'], landmarks=render_landmarks_3d)
         gnm_render = gnm_out['rendered_img']
         gnm_lm_ndc = gnm_out['landmarks']
 
@@ -921,6 +926,16 @@ def main() -> None:
         )
     landmark_weights = default_landmark_weights(68, device)
     inner_lm_weights = inner_face_landmark_weights(68, device)
+    mp_regressor: Optional[BarycentricLandmarkRegressor] = None
+    if args.stage == 'selfsup' and args.mediapipe_regressor is not None:
+        mp_regressor = BarycentricLandmarkRegressor.from_npz(args.mediapipe_regressor).to(device).eval()
+        inner_lm_weights[17:27] = float(args.mediapipe_brow_weight)
+        inner_lm_weights = inner_lm_weights * mp_regressor.valid_mask.to(inner_lm_weights.dtype)
+        print(
+            f'Loaded native GNM MediaPipe-68 barycentric regressor from {args.mediapipe_regressor} '
+            f'(valid={int(mp_regressor.valid_mask.sum().item())}/68, brow_weight={args.mediapipe_brow_weight:g})',
+            flush=True,
+        )
 
     manifest_bytes = (args.data_dir.resolve() / 'manifest.json').read_bytes()
     manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
@@ -961,6 +976,8 @@ def main() -> None:
         'roi_semantic_weight': args.roi_semantic_weight,
         'roi_crop_size': args.roi_crop_size,
         'zero_hint_midface': args.zero_hint_midface,
+        'mediapipe_regressor': str(args.mediapipe_regressor.resolve()) if args.mediapipe_regressor is not None else None,
+        'mediapipe_brow_weight': args.mediapipe_brow_weight if args.mediapipe_regressor is not None else None,
         'selfsup_lm_weight': args.selfsup_lm_weight,
         'selfsup_lip_weight': args.selfsup_lip_weight,
         'brow_detail_weight': args.brow_detail_weight,
@@ -1235,6 +1252,7 @@ def main() -> None:
                 gan_weight=args.gan_weight,
                 generator_anchor_params=generator_anchor_params,
                 generator_anchor_weight=args.generator_anchor_weight,
+                mp_regressor=mp_regressor,
                 freeze_encoder=args.freeze_encoder,
                 teacher_encoder=teacher_encoder,
                 flame=flame,
@@ -1327,6 +1345,7 @@ def main() -> None:
                     sapiens2_roi_weight=args.sapiens2_roi_weight,
                     generator_anchor_params=generator_anchor_params,
                     generator_anchor_weight=args.generator_anchor_weight,
+                    mp_regressor=mp_regressor,
                     teacher_encoder=teacher_encoder,
                     flame=flame,
                     flame_renderer=flame_renderer,
@@ -1392,6 +1411,7 @@ def main() -> None:
                         sapiens2_roi_weight=args.sapiens2_roi_weight,
                         generator_anchor_params=generator_anchor_params,
                         generator_anchor_weight=args.generator_anchor_weight,
+                        mp_regressor=mp_regressor,
                         teacher_encoder=teacher_encoder,
                         flame=flame,
                         flame_renderer=flame_renderer,
