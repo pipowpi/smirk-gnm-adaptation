@@ -254,7 +254,13 @@ def plot_fig1_pareto(records: Dict[str, Dict[str, Any]], out_dir: Path) -> List[
         color = _color_for_label(label)
         ax_l.scatter(x, y, s=size, c=color, marker=marker, edgecolors='black', linewidths=0.8, zorder=4)
         short = DISPLAY_NAMES.get(label, label)
-        dx, dy = (0.0009, 0.14) if not is_hero else (0.0010, -0.22)
+        left_offsets = {
+            'stage1_teacher_robust_aug': (-0.0052, -0.45),
+            'stage2_from_s1robust_semantic': (0.0010, -0.18),
+            'stage2_contact_w100_10ep': (0.0008, 0.28),
+            'stage2_contact_w100_lap150_10ep': (0.0012, -0.22),
+        }
+        dx, dy = left_offsets.get(label, (0.0009, 0.14))
         ax_l.annotate(
             f'{short}\n(Lap {lap:.2f})',
             xy=(x, y),
@@ -263,12 +269,13 @@ def plot_fig1_pareto(records: Dict[str, Dict[str, Any]], out_dir: Path) -> List[
             fontweight='bold' if is_hero else 'normal',
             color='#111111',
         )
+    ax_l.set_ylim(0.25, 4.45)
     if 'SMIRK-FLAME (baseline)' in records and records['SMIRK-FLAME (baseline)'].get('inner_nme_mp'):
         flame_nme = float(records['SMIRK-FLAME (baseline)']['inner_nme_mp'])
         ax_l.axvline(flame_nme, color=PALETTE['flame'], linestyle=':', linewidth=1.2, alpha=0.8)
         ax_l.text(
             flame_nme - 0.0006,
-            ax_l.get_ylim()[1] * 0.95 if ax_l.get_ylim()[1] > 0 else 4.0,
+            4.32,
             'SMIRK-FLAME\nNME',
             ha='right',
             va='top',
@@ -280,7 +287,7 @@ def plot_fig1_pareto(records: Dict[str, Dict[str, Any]], out_dir: Path) -> List[
     ax_l.set_ylabel('Closed-Lip |ΔZ|/s  (×1e-3, lower = cleaner 3D lips)')
     ax_l.annotate(
         'Better (lower-left)',
-        xy=(0.04, 0.06),
+        xy=(0.04, 0.24),
         xycoords='axes fraction',
         fontsize=8.0,
         color=PALETTE['hero'],
@@ -309,12 +316,13 @@ def plot_fig1_pareto(records: Dict[str, Dict[str, Any]], out_dir: Path) -> List[
         and isinstance(records[k].get('render_l1'), (int, float))
     ]
     offsets = {
-        'stage1_teacher_robust_aug': (-0.0045, 0.0018),
-        'stage2_from_s1robust_semantic': (0.0008, 0.0014),
-        'stage2_laplacian_w500': (0.0008, -0.0016),
-        'stage2_laplacian_w2000_huber': (0.0008, -0.0018),
-        'stage2_contact_w100_10ep': (0.0008, 0.0012),
-        'stage2_contact_w100_lap150_10ep': (0.0010, -0.0022),
+        'stage1_teacher_robust_aug': (-0.0046, 0.0016),
+        'stage2_from_s1robust_semantic': (0.0002, 0.0016),
+        'stage2_smooth_prior': (-0.0015, 0.0016),
+        'stage2_laplacian_w500': (0.0012, -0.0006),
+        'stage2_laplacian_w2000_huber': (0.0012, -0.0024),
+        'stage2_contact_w100_10ep': (0.0014, 0.0016),
+        'stage2_contact_w100_lap150_10ep': (-0.0018, -0.0036),
     }
     for r in present:
         label = r['label']
@@ -339,11 +347,12 @@ def plot_fig1_pareto(records: Dict[str, Dict[str, Any]], out_dir: Path) -> List[
             fontsize=8.0,
             fontweight='bold' if is_hero else 'normal',
         )
+    ax_r.set_ylim(0.0305, 0.0600)
     ax_r.set_title('B. Stage 2 Ablation Trade-off: 2D NME vs. Clay Render L1')
     ax_r.set_xlabel('FEED Inner MediaPipe NME  (lower = tighter 2D expression)')
     ax_r.set_ylabel('Clay Render L1 vs. FLAME  (lower = closer clay parity)')
 
-    fig.tight_layout()
+    fig.tight_layout(w_pad=2.2)
     paths = _save_fig(fig, out_dir, 'fig1_pareto_2d_vs_3d')
     plt.close(fig)
     return paths
@@ -487,7 +496,7 @@ def plot_fig3_latency_and_invariance(vl_metrics: Dict[str, Any], out_dir: Path) 
     ax_l.set_yticklabels([r[0] for r in rows], fontsize=8.5)
     ax_l.set_xlim(0, max(d['total'] for _, d in rows) * 1.22)
     ax_l.set_xlabel('GPU Latency per Image (ms, lower is faster)')
-    ax_l.set_title('A. End-to-End GPU Latency (17.8k-vert GNM vs. 5k-vert FLAME)')
+    ax_l.set_title('A. End-to-End GPU Latency (17.8k GNM vs. 5k FLAME)')
     ax_l.legend(loc='lower right', fontsize=8.0)
     sp1 = lat['batch_1']['hockey_mask_speedup']
     sp8 = lat['batch_8']['hockey_mask_speedup']
@@ -522,7 +531,7 @@ def plot_fig3_latency_and_invariance(vl_metrics: Dict[str, Any], out_dir: Path) 
     ax_r.set_title('B. Identity Shape Stability Across Expressions (Unseen FEED)')
     ax_r.legend(loc='upper right', fontsize=8.5)
 
-    fig.tight_layout()
+    fig.tight_layout(w_pad=2.4)
     paths = _save_fig(fig, out_dir, 'fig3_latency_and_shape_invariance')
     plt.close(fig)
     return paths

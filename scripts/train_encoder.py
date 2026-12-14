@@ -879,7 +879,7 @@ def main() -> None:
                 )
                 g_loss = g_l1 + 0.5 * g_grad + 0.1 * g_perc
                 g_loss.backward()
-                torch.nn.utils.clip_grad_norm_(generator.parameters(), 1.0)
+                torch.nn.utils.clip_grad_norm_(generator.parameters(), 1.0, error_if_nonfinite=True)
                 gen_opt.step()
                 g_loss_sum += float(g_loss.item())
                 g_steps += 1
@@ -990,9 +990,9 @@ def main() -> None:
             if not torch.isfinite(loss):
                 raise RuntimeError(f'Nonfinite training loss at epoch {epoch}, step {train_steps}')
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(encoder.parameters(), 1.0)
+            torch.nn.utils.clip_grad_norm_(encoder.parameters(), 1.0, error_if_nonfinite=True)
             if args.unfreeze_generator:
-                torch.nn.utils.clip_grad_norm_(generator.parameters(), 1.0)
+                torch.nn.utils.clip_grad_norm_(generator.parameters(), 1.0, error_if_nonfinite=True)
             optimizer.step()
             for key, val in batch_metrics.items():
                 train_accum[key] = train_accum.get(key, 0.0) + val

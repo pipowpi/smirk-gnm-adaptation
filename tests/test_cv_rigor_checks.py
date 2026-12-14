@@ -25,13 +25,14 @@ except ImportError:
 @unittest.skipUnless(HAS_CV_RIGOR_DEPS, 'numpy/torch not installed in stdlib-only CI')
 class TestCVRigorChecks(unittest.TestCase):
     def test_parse_feed_multiview_key_groups_clr_views(self) -> None:
-        k_c, v_c = parse_feed_multiview_key('angry_em_C_f000012.jpg', 'ID_7')
-        k_l, v_l = parse_feed_multiview_key('angry_em_L_f000012', 'ID_7')
-        k_r, v_r = parse_feed_multiview_key('angry_em_R_f000012', 'ID_7')
+        k_c, v_c, f_c = parse_feed_multiview_key('000012_MAU_mild_C_f000045.jpg', 'ID_7')
+        k_l, v_l, f_l = parse_feed_multiview_key('004981_MAU_mild_L_f000046', 'ID_7')
+        k_r, v_r, f_r = parse_feed_multiview_key('orig_009102_MAU_mild_R_f000047', 'ID_7')
         self.assertEqual(k_c, k_l)
         self.assertEqual(k_c, k_r)
         self.assertEqual((v_c, v_l, v_r), ('C', 'L', 'R'))
-        self.assertIsNone(parse_feed_multiview_key('celeba_000123.jpg', 'celeba'))
+        self.assertEqual((f_c, f_l, f_r), (45, 46, 47))
+        self.assertIsNone(parse_feed_multiview_key('000123_celeba_000123.jpg', 'celeba'))
 
     def test_rigid_procrustes_error_zero_under_rigid_transform(self) -> None:
         rng = np.random.default_rng(0)

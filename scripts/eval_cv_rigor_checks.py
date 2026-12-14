@@ -5,11 +5,12 @@ using only the lightweight MobileNetV3 encoders and linear blendshape decoders
 (zero nvdiffrast / PyTorch3D rasterization, zero UNet rendering):
 
   1. FEED Multi-View 3D Consistency (mm):
-     Groups synchronized Center/Left/Right (C/L/R) camera views of the exact
-     same subject, expression sequence, and frame index, decodes canonical
+     Pairs Center/Left/Right (C/L/R) camera views of the exact same subject
+     and expression sequence (exact frame match or within ``--max-frame-gap``
+     when per-camera MP4 lengths differ by a few frames), decodes canonical
      (zero head rotation) 3D inner-face landmarks (51 pts, 17..67) in physical
      millimeters, and measures rigid-Procrustes cross-view 3D consistency
-     (full inner face, mouth/lips 48..67, closed/open lip Z-depth, and pure
+     (full inner face, mouth/lips 48..67, mouth |ΔZ| depth, and pure
      expression-delta consistency). Replaces FLAME-as-GT circularity with real
      multi-view 3D geometry.
 
@@ -20,8 +21,8 @@ using only the lightweight MobileNetV3 encoders and linear blendshape decoders
      inner-face 3D anatomical landmarks (apples-to-apples across topologies)
      plus each model's full facial surface vertices.
 
-Both checks report paired deltas (GNM - FLAME) with both frame/tuple-level
-95% CIs and subject-clustered bootstrap 95% CIs.
+Both checks report paired deltas (GNM - FLAME) with both pair-level 95% CIs
+and subject-clustered bootstrap 95% CIs.
 """
 from __future__ import annotations
 
@@ -53,29 +54,34 @@ from smirk_gnm.runtime import (
 )
 
 # Match FEED extracted frame names such as:
-#   angry_em_C_f000012, angry_em_L_f000012.jpg, ID_7_happy_rot_R_f000045
-_FEED_VIEW_RE = re.compile(r'^(?P<prefix>.+)_(?P<view>[CLR])_(?P<frame>f\d+)$', re.IGNORECASE)
+#   000002_FF_NR_C_f000185, orig_000045_MAU_mild_L_f000046, angry_em_R_f000012.jpg
+_PREPARE_PREFIX_RE = re.compile(r'^(?:[a-zA-Z0-9]+_)?(?:\d{4,}_)+')
+_FEED_VIEW_RE = re.compile(r'^(?P<prefix>.+)_(?P<view>[CLR])_f(?P<frame>\d+)$', re.IGNORECASE)
 _FEED_VIEW_FALLBACK_RE = re.compile(r'^(?P<prefix>.+)_(?P<view>[CLR])$', re.IGNORECASE)
 
 
-def parse_feed_multiview_key(name: str, group: str) -> Optional[Tuple[str, str]]:
-    """Extract ``(sync_key, view)`` from a FEED sample name and subject group.
+def parse_feed_multiview_key(name: str, group: str) -> Optional[Tuple[str, str, int]]:
+    """Extract ``(seq_key, view, frame_idx)`` from a FEED sample name and subject group.
+
+    Strips leading numeric prefixes added by ``prepare_dataset.py`` (e.g.
+    ``000002_`` or ``orig_000045_``) so ``C``/``L``/``R`` views from the same
+    subject and sequence share ``seq_key``.
 
     Example:
-        ``parse_feed_multiview_key('angry_em_L_f000012', 'ID_7')``
-        -> ``('ID_7::angry_em::f000012', 'L')``
+        ``parse_feed_multiview_key('000045_MAU_mild_L_f000046', 'ID_7')``
+        -> ``('ID_7::MAU_mild', 'L', 46)``
 
     Returns ``None`` if no ``_C``/``_L``/``_R`` view tag is present.
     """
-    stem = Path(name).stem
+    stem = _PREPARE_PREFIX_RE.sub('', Path(name).stem)
     m = _FEED_VIEW_RE.match(stem)
     if m:
-        sync_key = f"{group}::{m.group('prefix')}::{m.group('frame').lower()}"
-        return sync_key, m.group('view').upper()
+        seq_key = f"{group}::{m.group('prefix')}"
+        return seq_key, m.group('view').upper(), int(m.group('frame'))
     m2 = _FEED_VIEW_FALLBACK_RE.match(stem)
     if m2:
-        sync_key = f"{group}::{m2.group('prefix')}"
-        return sync_key, m2.group('view').upper()
+        seq_key = f"{group}::{m2.group('prefix')}"
+        return seq_key, m2.group('view').upper(), 0
     return None
 
 
@@ -105,21 +111,10 @@ def rigid_procrustes_error_mm(
 
 
 def compute_neutral_mesh_dispersion_mm(meshes_mm: np.ndarray) -> Dict[str, float]:
-    """Compute parameterization-free intra-subject 3D shape dispersion in millimeters.
-
-    Args:
-        meshes_mm: ``(N, K, 3)`` array of canonical neutral 3D points (in mm)
-            predicted across ``N`` frames of a single subject.
-
-    Returns:
-        Dict with ``mean_3d_disp_mm`` (mean Euclidean distance to subject mean
-        after per-frame centroid centering), ``rms_3d_disp_mm``, and
-        ``p95_3d_disp_mm``.
-    """
+    """Compute parameterization-free intra-subject 3D shape dispersion in millimeters."""
     arr = np.asarray(meshes_mm, dtype=np.float64)
     if arr.ndim != 3 or arr.shape[0] < 2 or arr.shape[2] != 3:
         raise ValueError(f'Expected (N>=2, K, 3) array, got {arr.shape}')
-    # Center each frame to remove any residual canonical translation offset.
     centered = arr - arr.mean(axis=1, keepdims=True)
     mean_shape = centered.mean(axis=0, keepdims=True)
     dists = np.linalg.norm(centered - mean_shape, axis=-1)  # (N, K)
@@ -146,10 +141,7 @@ def summarize_clustered_paired_delta(
         raise ValueError('Mismatched lengths for paired clustered delta')
     diffs = np.asarray(cand_vals, dtype=np.float64) - np.asarray(base_vals, dtype=np.float64)
     mean_diff = float(diffs.mean())
-    if n < 2:
-        naive_ci = 0.0
-    else:
-        naive_ci = float(1.96 * diffs.std(ddof=1) / math.sqrt(n))
+    naive_ci = 0.0 if n < 2 else float(1.96 * diffs.std(ddof=1) / math.sqrt(n))
 
     by_cluster: Dict[str, List[float]] = defaultdict(list)
     for d, cid in zip(diffs.tolist(), cluster_ids):
@@ -220,7 +212,13 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument('--feed-dir', type=Path, required=True, help='Preprocessed FEED dataset dir with manifest.json')
     parser.add_argument('--split', choices=['train', 'val'], default='val')
-    parser.add_argument('--max-samples', type=int, default=0, help='Max samples to process (0 = all val frames for max multi-view pairs)')
+    parser.add_argument('--max-samples', type=int, default=0, help='Max samples to process (0 = all val frames)')
+    parser.add_argument(
+        '--max-frame-gap',
+        type=int,
+        default=5,
+        help='Max frame-index gap when pairing C/L/R views of the same sequence (0 = exact only)',
+    )
     parser.add_argument('--batch-size', type=int, default=16)
     parser.add_argument('--num-workers', type=int, default=2)
     parser.add_argument('--out-dir', type=Path, required=True, help='Output directory for JSON and Markdown summary')
@@ -239,23 +237,17 @@ def _evaluate_model_geometry(
     canon_expr_lm_mm: np.ndarray,
     canon_neut_lm_mm: np.ndarray,
     canon_neut_verts_mm: np.ndarray,
+    max_frame_gap: int = 5,
 ) -> Dict[str, Any]:
-    """Compute multi-view 3D consistency and neutral-mesh shape invariance from cached 3D predictions.
-
-    Args:
-        records: Dataset records with ``name`` and ``group`` keys.
-        canon_expr_lm_mm: ``(N, 51, 3)`` canonical expression-deformed inner landmarks (17..67) in mm.
-        canon_neut_lm_mm: ``(N, 51, 3)`` canonical neutral-expression inner landmarks (17..67) in mm.
-        canon_neut_verts_mm: ``(N, V_sub, 3)`` canonical neutral-expression surface vertices in mm.
-    """
+    """Compute multi-view 3D consistency and neutral-mesh shape invariance from cached 3D predictions."""
     # Slice indices inside the 51 inner landmarks (original 17..67 -> local 0..50):
     # Mouth/lips are original 48..67 -> local 31..51.
     mouth_slc = slice(31, 51)
     expr_delta_mm = canon_expr_lm_mm - canon_neut_lm_mm
 
-    # 1. Group synchronized multi-view tuples (C/L/R for same subject, sequence, frame).
-    sync_groups: Dict[str, Dict[str, int]] = defaultdict(dict)
-    sync_subject: Dict[str, str] = {}
+    # 1. Group frames by (subject, sequence) and camera view.
+    seq_views: Dict[str, Dict[str, List[Tuple[int, int]]]] = defaultdict(lambda: defaultdict(list))
+    seq_subject: Dict[str, str] = {}
     by_subject: Dict[str, List[int]] = defaultdict(list)
 
     for idx, rec in enumerate(records):
@@ -263,40 +255,56 @@ def _evaluate_model_geometry(
         by_subject[grp].append(idx)
         parsed = parse_feed_multiview_key(str(rec['name']), grp)
         if parsed is not None:
-            skey, view = parsed
-            sync_groups[skey][view] = idx
-            sync_subject[skey] = grp
+            seq_key, view, frame_idx = parsed
+            seq_views[seq_key][view].append((frame_idx, idx))
+            seq_subject[seq_key] = grp
 
     pair_records: List[Dict[str, Any]] = []
-    for skey in sorted(sync_groups.keys()):
-        views = sorted(sync_groups[skey].keys())
+    for seq_key in sorted(seq_views.keys()):
+        views = sorted(seq_views[seq_key].keys())
         if len(views) < 2:
             continue
-        subj = sync_subject[skey]
+        subj = seq_subject[seq_key]
         for i in range(len(views)):
             for j in range(i + 1, len(views)):
                 v1, v2 = views[i], views[j]
-                idx1, idx2 = sync_groups[skey][v1], sync_groups[skey][v2]
-                full_3d, full_dz = rigid_procrustes_error_mm(canon_expr_lm_mm[idx1], canon_expr_lm_mm[idx2])
-                mouth_3d, mouth_dz = rigid_procrustes_error_mm(
-                    canon_expr_lm_mm[idx1], canon_expr_lm_mm[idx2], subset=mouth_slc
-                )
-                # Pure expression delta consistency (no identity offset; direct Euclidean mm).
-                delta_full = float(np.linalg.norm(expr_delta_mm[idx1] - expr_delta_mm[idx2], axis=-1).mean())
-                delta_mouth = float(np.linalg.norm(expr_delta_mm[idx1, mouth_slc] - expr_delta_mm[idx2, mouth_slc], axis=-1).mean())
-                delta_mouth_dz = float(np.abs(expr_delta_mm[idx1, mouth_slc, 2] - expr_delta_mm[idx2, mouth_slc, 2]).mean())
-                pair_records.append({
-                    'sync_key': skey,
-                    'subject': subj,
-                    'pair': f'{v1}-{v2}',
-                    'full_3d_mm': full_3d,
-                    'full_dz_mm': full_dz,
-                    'mouth_3d_mm': mouth_3d,
-                    'mouth_dz_mm': mouth_dz,
-                    'expr_delta_full_mm': delta_full,
-                    'expr_delta_mouth_mm': delta_mouth,
-                    'expr_delta_mouth_dz_mm': delta_mouth_dz,
-                })
+                list1 = sorted(seq_views[seq_key][v1])
+                list2 = sorted(seq_views[seq_key][v2])
+                used2: set[int] = set()
+                for f1, idx1 in list1:
+                    best_gap = max_frame_gap + 1
+                    best_pos = -1
+                    for pos2, (f2, _idx2) in enumerate(list2):
+                        if pos2 in used2:
+                            continue
+                        gap = abs(f1 - f2)
+                        if gap < best_gap:
+                            best_gap = gap
+                            best_pos = pos2
+                    if best_pos < 0 or best_gap > max_frame_gap:
+                        continue
+                    used2.add(best_pos)
+                    f2, idx2 = list2[best_pos]
+                    full_3d, full_dz = rigid_procrustes_error_mm(canon_expr_lm_mm[idx1], canon_expr_lm_mm[idx2])
+                    mouth_3d, mouth_dz = rigid_procrustes_error_mm(
+                        canon_expr_lm_mm[idx1], canon_expr_lm_mm[idx2], subset=mouth_slc
+                    )
+                    delta_full = float(np.linalg.norm(expr_delta_mm[idx1] - expr_delta_mm[idx2], axis=-1).mean())
+                    delta_mouth = float(np.linalg.norm(expr_delta_mm[idx1, mouth_slc] - expr_delta_mm[idx2, mouth_slc], axis=-1).mean())
+                    delta_mouth_dz = float(np.abs(expr_delta_mm[idx1, mouth_slc, 2] - expr_delta_mm[idx2, mouth_slc, 2]).mean())
+                    pair_records.append({
+                        'sync_key': f'{seq_key}::{f1}-{f2}',
+                        'subject': subj,
+                        'pair': f'{v1}-{v2}',
+                        'frame_gap': int(best_gap),
+                        'full_3d_mm': full_3d,
+                        'full_dz_mm': full_dz,
+                        'mouth_3d_mm': mouth_3d,
+                        'mouth_dz_mm': mouth_dz,
+                        'expr_delta_full_mm': delta_full,
+                        'expr_delta_mouth_mm': delta_mouth,
+                        'expr_delta_mouth_dz_mm': delta_mouth_dz,
+                    })
 
     # 2. Per-subject neutral-mesh 3D shape invariance (mm).
     per_subject_shape: Dict[str, Any] = {}
@@ -318,8 +326,11 @@ def _evaluate_model_geometry(
         return float(np.mean([r[key] for r in pair_records])) if pair_records else float('nan')
 
     mv_summary = {
-        'num_sync_moments': sum(1 for v in sync_groups.values() if len(v) >= 2),
+        'num_sync_moments': len({r['sync_key'] for r in pair_records}),
         'num_view_pairs': len(pair_records),
+        'num_exact_gap0_pairs': sum(1 for r in pair_records if r['frame_gap'] == 0),
+        'mean_frame_gap': _mean('frame_gap'),
+        'max_frame_gap_allowed': int(max_frame_gap),
         'num_subjects': len({r['subject'] for r in pair_records}),
         'full_3d_mm': _mean('full_3d_mm'),
         'mouth_3d_mm': _mean('mouth_3d_mm'),
@@ -371,7 +382,6 @@ def main() -> None:
 
     smirk_enc.create_backbone = offline_backbone
 
-    # Load FLAME + SMIRK encoder (NO Renderer, NO SmirkGenerator!).
     smirk_ckpt = load_torch_checkpoint(args.smirk_checkpoint.resolve())
     teacher_encoder = smirk_enc.SmirkEncoder().to(device).eval()
     teacher_encoder.load_state_dict(
@@ -380,7 +390,6 @@ def main() -> None:
     )
     flame = FLAME(flame_model_path=str(resolve_flame_model_path(smirk_repo, args.flame_model))).to(device).eval()
 
-    # Load GNM (NO GNMRenderer!).
     gnm = gnm_pytorch.GNM.from_custom_file(str(args.gnm_model.resolve())).to(device).eval()
     lm_type = gnm_pytorch.GNMLandmarksType.HEAD_SPARSE_68
     preload_gnm_landmarks_on_device(gnm, lm_type, device)
@@ -399,7 +408,7 @@ def main() -> None:
             f_neut['landmarks_fan_3d'][0, 36].cpu().numpy() - f_neut['landmarks_fan_3d'][0, 45].cpu().numpy()
         ) * 1000.0)
 
-        g_zero_verts, g_zero_lm = gnm.vertices_and_landmarks(
+        _, g_zero_lm = gnm.vertices_and_landmarks(
             lm_type,
             identity=torch.zeros((1, gnm.identity_dim), device=device),
             expression=torch.zeros((1, gnm.expression_dim), device=device),
@@ -412,7 +421,6 @@ def main() -> None:
         gnm_iod_mm = float(np.linalg.norm(
             g_zero_lm[0, 36].cpu().numpy() - g_zero_lm[0, 45].cpu().numpy()
         ) * gnm_to_mm)
-        # Subsample surface vertices deterministically (up to 1000 pts) for fast CPU dispersion.
         rng_v = np.random.default_rng(args.seed)
         flame_v_all = int(f_neut['vertices'].shape[1])
         flame_v_sub = torch.as_tensor(
@@ -444,7 +452,7 @@ def main() -> None:
         shuffle=False,
         num_workers=args.num_workers,
     )
-    print(f'[Dataset] {n_eval} frames from {args.feed_dir} ({args.split})', flush=True)
+    print(f'[Dataset] {n_eval} frames from {args.feed_dir} ({args.split}), max_frame_gap={args.max_frame_gap}', flush=True)
 
     # 1. Run SMIRK-FLAME baseline.
     t0 = time.perf_counter()
@@ -455,14 +463,12 @@ def main() -> None:
         for batch in loader:
             imgs = batch['image'].to(device)
             fp = teacher_encoder(imgs)
-            # Canonical expression: zero global head pose, keep shape + expression + jaw + eyelid.
             fp_canon_expr = dict(fp)
             if 'pose_params' in fp_canon_expr:
                 fp_canon_expr['pose_params'] = torch.zeros_like(fp_canon_expr['pose_params'])
             out_expr = flame(fp_canon_expr)
             f_expr_lm_list.append((out_expr['landmarks_fan_3d'][:, 17:68].cpu().numpy()) * 1000.0)
 
-            # Canonical neutral shape: zero expression, jaw, eyelid, and pose.
             fp_canon_neut = dict(fp)
             for k in ('expression_params', 'jaw_params', 'eyelid_params', 'pose_params', 'neck_pose_params', 'eye_pose_params'):
                 if k in fp_canon_neut:
@@ -476,22 +482,25 @@ def main() -> None:
         np.concatenate(f_expr_lm_list, axis=0),
         np.concatenate(f_neut_lm_list, axis=0),
         np.concatenate(f_neut_v_list, axis=0),
+        max_frame_gap=args.max_frame_gap,
     )
-    print(f'[SMIRK-FLAME] Done in {time.perf_counter() - t0:.1f}s '
-          f'(pairs={flame_res["multiview_summary"]["num_view_pairs"]}, '
-          f'moments={flame_res["multiview_summary"]["num_sync_moments"]})', flush=True)
+    mv0 = flame_res['multiview_summary']
+    print(
+        f'[SMIRK-FLAME] Done in {time.perf_counter() - t0:.1f}s '
+        f'(pairs={mv0["num_view_pairs"]}, exact_gap0={mv0["num_exact_gap0_pairs"]}, '
+        f'mean_gap={mv0["mean_frame_gap"]:.2f} fr)',
+        flush=True,
+    )
 
     all_models: List[Dict[str, Any]] = [{
         'label': 'SMIRK-FLAME (baseline)',
         'checkpoint': str(args.smirk_checkpoint.resolve()),
-        'multiview': flame_res['multiview_summary'],
+        'multiview': mv0,
         'neutral_shape': flame_res['neutral_shape_summary'],
         'paired_delta_vs_flame': None,
     }]
 
-    flame_pair_map = {
-        (r['sync_key'], r['pair']): r for r in flame_res['multiview_pairs']
-    }
+    flame_pair_map = {(r['sync_key'], r['pair']): r for r in flame_res['multiview_pairs']}
 
     # 2. Run each GNM checkpoint.
     for ckpt_path in args.checkpoints:
@@ -535,10 +544,10 @@ def main() -> None:
             np.concatenate(g_expr_lm_list, axis=0),
             np.concatenate(g_neut_lm_list, axis=0),
             np.concatenate(g_neut_v_list, axis=0),
+            max_frame_gap=args.max_frame_gap,
         )
         label = ckpt_resolved.parent.name if ckpt_resolved.name in {'best.pt', 'latest.pt'} else ckpt_resolved.stem
 
-        # Compute paired & subject-clustered deltas vs FLAME on exact same synchronized view pairs.
         paired_keys = ['full_3d_mm', 'mouth_3d_mm', 'mouth_dz_mm', 'expr_delta_full_mm', 'expr_delta_mouth_mm']
         paired_stats: Dict[str, Any] = {}
         if g_res['multiview_pairs'] and flame_pair_map:
@@ -565,12 +574,12 @@ def main() -> None:
             'paired_delta_vs_flame': paired_stats,
         })
 
-    # Write JSON and concise Markdown summary.
     payload = {
         'git': git_metadata(REPO_ROOT),
         'feed_dir': str(args.feed_dir.resolve()),
         'split': args.split,
         'num_samples': n_eval,
+        'max_frame_gap': args.max_frame_gap,
         'scale_calibration': {
             'flame_neutral_iod_mm': flame_iod_mm,
             'gnm_to_mm': gnm_to_mm,
@@ -584,10 +593,11 @@ def main() -> None:
     md_lines = [
         '# Pure-CV Rigor Checks: Multi-View 3D Consistency & Neutral-Mesh Shape Invariance (mm)',
         '',
-        f'- Dataset: `{args.feed_dir.resolve()}` (`{args.split}`, `N={n_eval}` frames)',
+        f'- Dataset: `{args.feed_dir.resolve()}` (`{args.split}`, `N={n_eval}` frames, `max_frame_gap={args.max_frame_gap}`)',
         f'- Physical Scale Calibration: FLAME neutral IOD = `{flame_iod_mm:.2f} mm`, GNM neutral IOD = `{gnm_iod_mm:.2f} mm`',
+        f'- Synchronized View Pairs: `{mv0["num_view_pairs"]}` (`exact_gap0={mv0["num_exact_gap0_pairs"]}`, mean frame gap=`{mv0["mean_frame_gap"]:.2f}` fr)',
         '',
-        '## 1. FEED Synchronized Multi-View 3D Consistency (Lower is Better, mm)',
+        '## 1. FEED Multi-View 3D Consistency (Lower is Better, mm)',
         '| Model | View Pairs | Full Inner 3D (mm) ↓ | Mouth 3D (mm) ↓ | Mouth |ΔZ| (mm) ↓ | Expr-Delta 3D (mm) ↓ | Expr-Delta Mouth (mm) ↓ |',
         '| --- | ---: | ---: | ---: | ---: | ---: | ---: |',
     ]

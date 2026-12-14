@@ -1,6 +1,6 @@
 # smirk-gnm
 
-This repository adapts [SMIRK](https://github.com/georgeretsi/smirk) to use Google's [GNM](https://github.com/google/GNM) parametric head model as a replacement for [FLAME](https://flame.is.tue.mpg.de/), while keeping SMIRK's neural image-to-image translator (`SmirkGenerator`) frozen.
+This repository adapts [SMIRK](https://github.com/georgeretsi/smirk) to use Google's [GNM](https://github.com/google/GNM) parametric head model as a replacement for [FLAME](https://flame.is.tue.mpg.de/), keeping SMIRK's neural image-to-image translator (`SmirkGenerator`) frozen in all primary runs (with optional `--unfreeze-generator` and `--adapt-generator-epochs` flags in `scripts/train_encoder.py` for causal ablation studies). See `configs/env_baseline_server.md` and `configs/env_modern_local.md` for pinned dependency profiles.
 
 ## Background
 
