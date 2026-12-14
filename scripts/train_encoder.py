@@ -41,12 +41,14 @@ from smirk_gnm.dataset import (
 from smirk_gnm.env import git_metadata, resolve_project_paths
 from smirk_gnm.losses import (
     DINOv2SemanticLoss,
+    DynamicGradBalancer,
     VGGPerceptualLoss,
     brow_detail_loss,
     build_midface_roi_mask_batch,
     build_mouth_roi_mask_batch,
     build_uniform_laplacian_edges,
     contact_geometry_loss,
+    crop_and_resize_midface_roi,
     default_landmark_weights,
     gnm_parameter_prior,
     inner_face_landmark_weights,
@@ -66,6 +68,7 @@ from smirk_gnm.runtime import (
     load_torch_checkpoint,
     preload_gnm_landmarks_on_device,
 )
+from smirk_gnm.tracking import append_experiment_run, build_run_manifest, write_run_manifest
 
 
 def parse_args() -> argparse.Namespace:
@@ -121,6 +124,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--robust-augment', action='store_true', default=cfg.get('robust_augment', False), help='Enable exact 2x3 affine jitter plus encoder-input-only forehead/patch occlusion and blur on train split')
     parser.add_argument('--perceptual-weight', type=float, default=default_perceptual, help='Weight for frozen VGG16 perceptual loss on gnm_recon (Stage 2 default 0.15)')
     parser.add_argument('--semantic-weight', type=float, default=cfg.get('semantic_weight', 0.0), help='Weight for frozen Apache-2.0 DINOv2 semantic cosine loss on gnm_recon')
+    parser.add_argument('--roi-perceptual-weight', type=float, default=cfg.get('roi_perceptual_weight', 0.0), help='Weight for zoomed nose+mouth midface ROI VGG16 perceptual loss')
+    parser.add_argument('--roi-semantic-weight', type=float, default=cfg.get('roi_semantic_weight', 0.0), help='Weight for zoomed nose+mouth midface ROI DINOv2 semantic loss')
+    parser.add_argument('--roi-crop-size', type=int, default=cfg.get('roi_crop_size', 112), help='Upsampled size for zoomed midface ROI losses (multiple of 14 for DINOv2, default 112)')
+    parser.add_argument('--zero-hint-midface', action='store_true', default=cfg.get('zero_hint_midface', False), help='Suppress sparse RGB hint pixels inside nose+mouth midface ROI during training')
     parser.add_argument('--selfsup-lm-weight', type=float, default=cfg.get('selfsup_lm_weight', 2.0), help='Weight for MediaPipe inner-face 2D landmark MSE in Stage 2')
     parser.add_argument('--selfsup-lip-weight', type=float, default=cfg.get('selfsup_lip_weight', 3.0), help='Weight for MediaPipe lip/eye detail loss in Stage 2')
     parser.add_argument('--brow-detail-weight', type=float, default=cfg.get('brow_detail_weight', 0.0), help='Weight for translation-invariant brow furrow/tilt detail loss')
@@ -134,6 +141,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--detail-huber-beta', type=float, default=cfg.get('detail_huber_beta', 0.0), help='If > 0, use L2-calibrated Smooth-L1 (Huber) beta in NDC for Stage 2 lip/eye and scrunch detail losses (e.g. 0.02)')
     parser.add_argument('--laplacian-weight', type=float, default=cfg.get('laplacian_weight', 0.0), help='Weight for mesh-space discrete Laplacian smoothness ||L ΔV||^2 on canonical expression displacement (e.g. 500.0 or 1500.0)')
     parser.add_argument('--contact-weight', type=float, default=cfg.get('contact_weight', 0.0), help='Weight for canonical 3D cross-boundary lip/eyelid non-penetration and closed-contact Z-shear alignment (e.g. 30.0)')
+    parser.add_argument('--recon-grad-weight', type=float, default=cfg.get('recon_grad_weight', 0.5), help='Weight for Stage 2 spatial RGB gradient L1 on gnm_recon (default 0.5)')
+    parser.add_argument('--dynamic-grad-balance', action='store_true', default=cfg.get('dynamic_grad_balance', False), help='Dynamically balance 3 loss groups (photo/lm/geom) by EMA gradient norm on expression_encoder')
+    parser.add_argument('--grad-balance-interval', type=int, default=cfg.get('grad_balance_interval', 25), help='Steps between EMA gradient-norm updates when --dynamic-grad-balance is enabled')
+    parser.add_argument('--grad-balance-targets', type=float, nargs=3, default=cfg.get('grad_balance_targets', [0.45, 0.30, 0.25]), help='Target expression gradient shares for [photo, lm, geom] groups')
+    parser.add_argument('--adapt-generator-epochs', type=int, default=cfg.get('adapt_generator_epochs', 0), help='Pre-adapt SmirkGenerator on GNM clay renders with encoder frozen for N epochs, then re-freeze generator for Stage 2')
+    parser.add_argument('--adapt-generator-lr', type=float, default=cfg.get('adapt_generator_lr', 5e-5), help='Learning rate for staged GNM generator adaptation (--adapt-generator-epochs)')
     parser.add_argument('--full-dims', action='store_true', default=cfg.get('full_dims', False), help='Predict all 253/383 GNM dims instead of 170/350 facial subspace')
     parser.add_argument('--device', choices=['cuda', 'cpu'], default=cfg.get('device', 'cuda'))
     parser.add_argument('--seed', type=int, default=cfg.get('seed', 42))
@@ -241,6 +254,10 @@ def compute_batch_losses(
     perceptual_weight: float = 0.0,
     semantic_loss_fn: Optional[torch.nn.Module] = None,
     semantic_weight: float = 0.0,
+    roi_perceptual_weight: float = 0.0,
+    roi_semantic_weight: float = 0.0,
+    roi_crop_size: int = 112,
+    zero_hint_midface: bool = False,
     selfsup_lm_weight: float = 2.0,
     selfsup_lip_weight: float = 3.0,
     brow_detail_weight: float = 0.0,
@@ -256,6 +273,8 @@ def compute_batch_losses(
     laplacian_weight: float = 0.0,
     laplacian_buffers: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, float]] = None,
     contact_weight: float = 0.0,
+    recon_grad_weight: float = 0.5,
+    grad_balancer: Optional[DynamicGradBalancer] = None,
     face_scale: float = 1.0,
     mask_seed: Optional[int] = None,
     teacher_encoder: Optional[torch.nn.Module] = None,
@@ -268,6 +287,7 @@ def compute_batch_losses(
     encoder_images = batch.get('encoder_image', batch['image']).to(device)
     landmarks_px = batch['landmarks_px'].to(device)
     landmarks_68_px = batch['landmarks_68_px'].to(device)
+    mp_lm_ndc_all = pixels_to_ndc(landmarks_68_px)
 
     params = encoder(encoder_images)
     gnm_inputs = {key: val for key, val in params.items() if key != 'camera'}
@@ -276,6 +296,11 @@ def compute_batch_losses(
     gnm_render = gnm_out['rendered_img']
     gnm_lm_ndc = gnm_out['landmarks']
 
+    exclude_hint_mask = (
+        build_midface_roi_mask_batch(mp_lm_ndc_all)
+        if (zero_hint_midface and mask_seed is None)
+        else None
+    )
     masked_input = build_gnm_masked_input(
         images,
         landmarks_px,
@@ -283,6 +308,7 @@ def compute_batch_losses(
         create_mask_fn,
         masking_module,
         deterministic_seed=mask_seed,
+        exclude_hint_mask=exclude_hint_mask,
     )
     gnm_recon = generator(torch.cat([gnm_render, masked_input], dim=1))
     gnm_mask = (gnm_render.detach().abs().sum(dim=1, keepdim=True) > 0).float()
@@ -336,6 +362,18 @@ def compute_batch_losses(
         if (semantic_loss_fn is not None and semantic_weight > 0.0)
         else images.new_zeros(())
     )
+    roi_perceptual = images.new_zeros(())
+    roi_semantic = images.new_zeros(())
+    if (roi_perceptual_weight > 0.0 and perceptual_loss_fn is not None) or (
+        roi_semantic_weight > 0.0 and semantic_loss_fn is not None
+    ):
+        pred_roi, target_roi = crop_and_resize_midface_roi(
+            gnm_recon, images, mp_lm_ndc_all, out_size=roi_crop_size
+        )
+        if roi_perceptual_weight > 0.0 and perceptual_loss_fn is not None:
+            roi_perceptual = perceptual_loss_fn(pred_roi, target_roi)
+        if roi_semantic_weight > 0.0 and semantic_loss_fn is not None:
+            roi_semantic = semantic_loss_fn(pred_roi, target_roi)
 
     visuals: Dict[str, torch.Tensor] = {
         'images': images,
@@ -470,27 +508,41 @@ def compute_batch_losses(
         cycled_params = encoder(cycled_image)
         cycle_loss = (cycled_params['expression'] - expr_target).square().mean()
 
-    total = (
+    photo_group = (
         1.0 * recon_l1
-        + 0.5 * recon_grad
+        + recon_grad_weight * recon_grad
         + perceptual_weight * recon_perceptual
         + semantic_weight * recon_semantic
-        + selfsup_lm_weight * lm_mse
+        + roi_perceptual_weight * roi_perceptual
+        + roi_semantic_weight * roi_semantic
+    )
+    lm_group = (
+        selfsup_lm_weight * lm_mse
         + selfsup_lip_weight * lip_detail
         + brow_detail_weight * brow_detail
         + scrunch_weight * scrunch
-        + cycle_weight * cycle_loss
+    )
+    geom_group = (
+        cycle_weight * cycle_loss
         + stage1_anchor_weight * anchor_loss
         + laplacian_weight * laplacian_loss
         + contact_weight * contact_loss
         + prior_loss
     )
+    if grad_balancer is not None:
+        group_losses = {'photo': photo_group, 'lm': lm_group, 'geom': geom_group}
+        grad_balancer.maybe_update(group_losses, list(encoder.expression_encoder.parameters()))
+        total = grad_balancer.combine(group_losses)
+    else:
+        total = photo_group + lm_group + geom_group
     metrics = {
         'total': float(total.item()),
         'recon_l1': float(recon_l1.item()),
         'recon_grad': float(recon_grad.item()),
         'perceptual': float(recon_perceptual.item()),
         'semantic': float(recon_semantic.item()),
+        'roi_perceptual': float(roi_perceptual.item()),
+        'roi_semantic': float(roi_semantic.item()),
         'lm_mse': float(lm_mse.item()),
         'lip_detail': float(lip_detail.item()),
         'brow_detail': float(brow_detail.item()),
@@ -565,11 +617,11 @@ def main() -> None:
     generator = load_frozen_smirk_generator(smirk_ckpt, device)
 
     perceptual_loss_fn: Optional[torch.nn.Module] = None
-    if args.perceptual_weight > 0.0:
+    if args.perceptual_weight > 0.0 or args.roi_perceptual_weight > 0.0:
         perceptual_loss_fn = VGGPerceptualLoss().to(device).eval()
 
     semantic_loss_fn: Optional[torch.nn.Module] = None
-    if args.semantic_weight > 0.0:
+    if args.semantic_weight > 0.0 or args.roi_semantic_weight > 0.0:
         semantic_loss_fn = DINOv2SemanticLoss().to(device).eval()
 
     if args.resume is not None:
@@ -690,6 +742,10 @@ def main() -> None:
         'robust_augment': args.robust_augment,
         'perceptual_weight': args.perceptual_weight,
         'semantic_weight': args.semantic_weight,
+        'roi_perceptual_weight': args.roi_perceptual_weight,
+        'roi_semantic_weight': args.roi_semantic_weight,
+        'roi_crop_size': args.roi_crop_size,
+        'zero_hint_midface': args.zero_hint_midface,
         'selfsup_lm_weight': args.selfsup_lm_weight,
         'selfsup_lip_weight': args.selfsup_lip_weight,
         'brow_detail_weight': args.brow_detail_weight,
@@ -703,12 +759,68 @@ def main() -> None:
         'detail_huber_beta': args.detail_huber_beta,
         'laplacian_weight': args.laplacian_weight,
         'contact_weight': args.contact_weight,
+        'recon_grad_weight': args.recon_grad_weight,
+        'dynamic_grad_balance': args.dynamic_grad_balance,
+        'grad_balance_interval': args.grad_balance_interval if args.dynamic_grad_balance else None,
+        'grad_balance_targets': list(args.grad_balance_targets) if args.dynamic_grad_balance else None,
+        'adapt_generator_epochs': args.adapt_generator_epochs,
+        'adapt_generator_lr': args.adapt_generator_lr if args.adapt_generator_epochs > 0 else None,
         'train_samples': len(train_dataset),
         'replay_samples': replay_samples,
         'val_samples': len(val_dataset),
         'device': str(device),
     }
     (output_dir / 'config.json').write_text(json.dumps(config, indent=2) + '\n')
+
+    defaults_paths = resolve_project_paths()
+    known_roots = {
+        'DATA_ROOT': defaults_paths['data_root'],
+        'OUTPUT_ROOT': defaults_paths['output_root'],
+        'REPO_ROOT': REPO_ROOT,
+    }
+    parameter_class = {
+        'architecture': 'GNMEncoder (3x MobileNetV3-Large) + Apache-2.0 GNM (hockey_mask, 8870 tris)',
+        'restrict_facial_dims': not args.full_dims,
+        'active_dims': '170 facial id + 350 regional expr + 6 pose/cam' if not args.full_dims else '253 id + 383 expr + 6 pose/cam',
+        'freeze_shape': args.freeze_shape,
+        'freeze_expression_backbone': args.freeze_expression_backbone,
+        'unfreeze_generator': args.unfreeze_generator,
+    }
+    targets_list = (
+        ['frozen_SMIRK_FLAME_render', 'FLAME_68_landmarks', 'real_RGB_recon']
+        if args.stage == 'teacher'
+        else [
+            'real_RGB_input_photo (L1/Grad/VGG16/DINOv2/MidfaceROI)',
+            'MediaPipe_2D_inner_face_landmarks',
+            'Stage1_identity_camera_anchor',
+            'canonical_3D_GNM_contact_and_laplacian',
+        ]
+    )
+    dataset_info = {
+        'primary': args.data_dir.resolve(),
+        'replay': replay_dir,
+        'train_samples': len(train_dataset),
+        'replay_samples': replay_samples,
+        'val_samples': len(val_dataset),
+    }
+    best_epoch_num: Optional[int] = None
+    best_val_snapshot: Optional[Dict[str, float]] = None
+    best_replay_snapshot: Optional[Dict[str, float]] = None
+    write_run_manifest(
+        output_dir,
+        build_run_manifest(
+            run_name=output_dir.name,
+            stage=args.stage,
+            git_info=config['git'],
+            manifest_sha256=manifest_sha256,
+            hyperparameters=config,
+            parameter_class=parameter_class,
+            targets=targets_list,
+            dataset_info=dataset_info,
+            status='running',
+            known_roots=known_roots,
+        ),
+    )
 
     # Create a single persistent Adam optimizer so head moments are preserved when backbones unfreeze.
     start_unfrozen = args.freeze_backbone_epochs <= 0
@@ -726,6 +838,76 @@ def main() -> None:
         group['base_lr'] = group['lr']
     optimizer = torch.optim.Adam(initial_groups)
     backbones_added_to_optimizer = start_unfrozen
+
+    if args.stage == 'selfsup' and args.adapt_generator_epochs > 0:
+        print(
+            f'Pre-adapting SmirkGenerator to GNM clay renders for {args.adapt_generator_epochs} epoch(s) '
+            f'(encoder frozen, lr={args.adapt_generator_lr:g})...',
+            flush=True,
+        )
+        encoder.eval()
+        for param in encoder.parameters():
+            param.requires_grad_(False)
+        generator.train()
+        for param in generator.parameters():
+            param.requires_grad_(True)
+        gen_opt = torch.optim.Adam(generator.parameters(), lr=args.adapt_generator_lr)
+        for gen_ep in range(1, args.adapt_generator_epochs + 1):
+            g_start = time.perf_counter()
+            g_loss_sum = 0.0
+            g_steps = 0
+            for batch in train_loader:
+                images = batch['image'].to(device)
+                landmarks_px = batch['landmarks_px'].to(device)
+                with torch.no_grad():
+                    enc_params = encoder(images)
+                    gnm_in = {k: v for k, v in enc_params.items() if k != 'camera'}
+                    verts, lm3d = gnm.vertices_and_landmarks(landmark_type, **gnm_in)
+                    gnm_render = gnm_renderer(verts, enc_params['camera'], landmarks=lm3d)['rendered_img']
+                    gnm_mask = (gnm_render.abs().sum(dim=1, keepdim=True) > 0).float()
+                    masked_in = build_gnm_masked_input(
+                        images, landmarks_px, gnm_render, create_mask, masking_module, deterministic_seed=None
+                    )
+                gen_opt.zero_grad(set_to_none=True)
+                gnm_recon = generator(torch.cat([gnm_render, masked_in], dim=1))
+                g_l1 = masked_l1_loss(gnm_recon, images, gnm_mask) + 0.25 * masked_l1_loss(gnm_recon, images)
+                g_grad = masked_gradient_l1_loss(gnm_recon, images, gnm_mask)
+                g_perc = (
+                    perceptual_loss_fn(gnm_recon, images, gnm_mask)
+                    if perceptual_loss_fn is not None
+                    else images.new_zeros(())
+                )
+                g_loss = g_l1 + 0.5 * g_grad + 0.1 * g_perc
+                g_loss.backward()
+                torch.nn.utils.clip_grad_norm_(generator.parameters(), 1.0, error_if_nonfinite=True)
+                gen_opt.step()
+                g_loss_sum += float(g_loss.item())
+                g_steps += 1
+            print(
+                f'  [GenAdapt {gen_ep}/{args.adapt_generator_epochs}] loss={g_loss_sum / max(1, g_steps):.5f} '
+                f'({time.perf_counter() - g_start:.1f}s)',
+                flush=True,
+            )
+        torch.save({'generator_state_dict': generator.state_dict()}, output_dir / 'adapted_generator.pt')
+        if not args.unfreeze_generator:
+            generator.eval()
+            for param in generator.parameters():
+                param.requires_grad_(False)
+        for param in encoder.parameters():
+            param.requires_grad_(True)
+        print(f'Saved GNM-adapted SmirkGenerator to {output_dir / "adapted_generator.pt"} and re-froze generator.', flush=True)
+
+    grad_balancer: Optional[DynamicGradBalancer] = None
+    if args.stage == 'selfsup' and args.dynamic_grad_balance:
+        t_photo, t_lm, t_geom = args.grad_balance_targets
+        grad_balancer = DynamicGradBalancer(
+            {'photo': t_photo, 'lm': t_lm, 'geom': t_geom},
+            update_interval=args.grad_balance_interval,
+        )
+        print(
+            f'Enabled DynamicGradBalancer (targets photo={t_photo:.2f}, lm={t_lm:.2f}, geom={t_geom:.2f}, '
+            f'interval={args.grad_balance_interval})', flush=True,
+        )
 
     best_val_loss = float('inf')
     metrics_file = output_dir / 'metrics.jsonl'
@@ -777,6 +959,10 @@ def main() -> None:
                 perceptual_weight=args.perceptual_weight,
                 semantic_loss_fn=semantic_loss_fn,
                 semantic_weight=args.semantic_weight,
+                roi_perceptual_weight=args.roi_perceptual_weight,
+                roi_semantic_weight=args.roi_semantic_weight,
+                roi_crop_size=args.roi_crop_size,
+                zero_hint_midface=args.zero_hint_midface,
                 selfsup_lm_weight=args.selfsup_lm_weight,
                 selfsup_lip_weight=args.selfsup_lip_weight,
                 brow_detail_weight=args.brow_detail_weight,
@@ -792,6 +978,8 @@ def main() -> None:
                 laplacian_weight=args.laplacian_weight,
                 laplacian_buffers=laplacian_buffers,
                 contact_weight=args.contact_weight,
+                recon_grad_weight=args.recon_grad_weight,
+                grad_balancer=grad_balancer,
                 face_scale=face_scale,
                 mask_seed=None,
                 teacher_encoder=teacher_encoder,
@@ -802,9 +990,9 @@ def main() -> None:
             if not torch.isfinite(loss):
                 raise RuntimeError(f'Nonfinite training loss at epoch {epoch}, step {train_steps}')
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(encoder.parameters(), 1.0)
+            torch.nn.utils.clip_grad_norm_(encoder.parameters(), 1.0, error_if_nonfinite=True)
             if args.unfreeze_generator:
-                torch.nn.utils.clip_grad_norm_(generator.parameters(), 1.0)
+                torch.nn.utils.clip_grad_norm_(generator.parameters(), 1.0, error_if_nonfinite=True)
             optimizer.step()
             for key, val in batch_metrics.items():
                 train_accum[key] = train_accum.get(key, 0.0) + val
@@ -837,6 +1025,10 @@ def main() -> None:
                     perceptual_weight=args.perceptual_weight,
                     semantic_loss_fn=semantic_loss_fn,
                     semantic_weight=args.semantic_weight,
+                    roi_perceptual_weight=args.roi_perceptual_weight,
+                    roi_semantic_weight=args.roi_semantic_weight,
+                    roi_crop_size=args.roi_crop_size,
+                    zero_hint_midface=False,
                     selfsup_lm_weight=args.selfsup_lm_weight,
                     selfsup_lip_weight=args.selfsup_lip_weight,
                     brow_detail_weight=args.brow_detail_weight,
@@ -852,6 +1044,7 @@ def main() -> None:
                     laplacian_weight=args.laplacian_weight,
                     laplacian_buffers=laplacian_buffers,
                     contact_weight=args.contact_weight,
+                    recon_grad_weight=args.recon_grad_weight,
                     face_scale=face_scale,
                     mask_seed=args.seed * 10000 + val_steps,
                     teacher_encoder=teacher_encoder,
@@ -889,6 +1082,10 @@ def main() -> None:
                         perceptual_weight=args.perceptual_weight,
                         semantic_loss_fn=semantic_loss_fn,
                         semantic_weight=args.semantic_weight,
+                        roi_perceptual_weight=args.roi_perceptual_weight,
+                        roi_semantic_weight=args.roi_semantic_weight,
+                        roi_crop_size=args.roi_crop_size,
+                        zero_hint_midface=False,
                         selfsup_lm_weight=args.selfsup_lm_weight,
                         selfsup_lip_weight=args.selfsup_lip_weight,
                         brow_detail_weight=args.brow_detail_weight,
@@ -904,6 +1101,7 @@ def main() -> None:
                         laplacian_weight=args.laplacian_weight,
                         laplacian_buffers=laplacian_buffers,
                         contact_weight=args.contact_weight,
+                        recon_grad_weight=args.recon_grad_weight,
                         face_scale=face_scale,
                         mask_seed=args.seed * 20000 + rep_steps,
                         teacher_encoder=teacher_encoder,
@@ -935,11 +1133,14 @@ def main() -> None:
             'val_metrics': val_avg,
             'replay_val_metrics': replay_val_avg,
         }
-        if args.unfreeze_generator:
+        if args.unfreeze_generator or args.adapt_generator_epochs > 0:
             ckpt_payload['generator_state_dict'] = generator.state_dict()
         torch.save(ckpt_payload, output_dir / 'latest.pt')
         if val_avg['total'] < best_val_loss:
             best_val_loss = val_avg['total']
+            best_epoch_num = epoch
+            best_val_snapshot = dict(val_avg)
+            best_replay_snapshot = dict(replay_val_avg) if replay_val_avg is not None else None
             torch.save(ckpt_payload, output_dir / 'best.pt')
 
         record: Dict[str, Any] = {
@@ -961,6 +1162,8 @@ def main() -> None:
                 f' val_brow={val_avg["brow_detail"]:.5f} val_scr={val_avg["scrunch"]:.5f}'
                 f' val_cyc={val_avg["cycle"]:.5f} val_perc={val_avg["perceptual"]:.4f}'
                 f' val_sem={val_avg["semantic"]:.4f} val_anc={val_avg["anchor"]:.5f}'
+                + (f' val_roip={val_avg["roi_perceptual"]:.4f}' if args.roi_perceptual_weight > 0.0 else '')
+                + (f' val_rois={val_avg["roi_semantic"]:.4f}' if args.roi_semantic_weight > 0.0 else '')
                 + (f' val_lap={val_avg["laplacian"]:.2e}' if args.laplacian_weight > 0.0 else '')
                 + (f' val_cnt={val_avg["contact"]:.2e}' if args.contact_weight > 0.0 else '')
             )
@@ -978,6 +1181,31 @@ def main() -> None:
             f'({record["seconds"]:.1f}s)',
             flush=True,
         )
+
+    final_manifest = build_run_manifest(
+        run_name=output_dir.name,
+        stage=args.stage,
+        git_info=config['git'],
+        manifest_sha256=manifest_sha256,
+        hyperparameters=config,
+        parameter_class=parameter_class,
+        targets=targets_list,
+        dataset_info=dataset_info,
+        status='completed',
+        best_epoch=best_epoch_num,
+        best_val_metrics=best_val_snapshot,
+        best_replay_metrics=best_replay_snapshot,
+        artifacts=[
+            f'{output_dir.name}/best.pt',
+            f'{output_dir.name}/latest.pt',
+            f'{output_dir.name}/metrics.jsonl',
+            f'{output_dir.name}/val_epoch_{args.epochs:04d}.png',
+        ],
+        known_roots=known_roots,
+    )
+    write_run_manifest(output_dir, final_manifest)
+    ledger_path = append_experiment_run(output_dir.parent, final_manifest)
+    print(f'Logged completed run manifest to {ledger_path}', flush=True)
 
 
 if __name__ == '__main__':

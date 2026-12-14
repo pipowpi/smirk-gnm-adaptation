@@ -59,3 +59,8 @@ docs/results/research_exp/smooth_stage2_clay_compare.png
 docs/results/research_exp/transfer_grid_4x4_*.png
 docs/results/research_exp/transfer_unfrozen_recon.png
 docs/results/research_exp/val_*.png
+
+# Local MLflow tracking store
+mlflow.db
+mlruns/
+.mlflow-venv/

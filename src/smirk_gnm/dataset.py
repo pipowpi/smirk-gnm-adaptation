@@ -228,12 +228,16 @@ def build_gnm_masked_input(
     masking_module: Any,
     sparse_point_ratio: float = 0.01,
     deterministic_seed: Optional[int] = None,
+    exclude_hint_mask: Optional[Tensor] = None,
 ) -> Tensor:
     """Build SMIRK translator's masked-photo input using only GNM's render and 2D landmarks.
 
     Zero FLAME dependency: samples sparse appearance hint pixels uniformly inside
     GNM's rendered face silhouette instead of FLAME triangle probabilities.
     Pass ``deterministic_seed`` during validation/evaluation so metrics are noise-free.
+    When ``exclude_hint_mask`` ``(B, 1, H, W)`` is provided during training, sparse RGB
+    hints are suppressed inside the masked region (e.g., mouth+nose ROI) so the frozen
+    translator cannot cheat from RGB hints and the 3D mesh must carry the expression.
     """
     batch_size, _, height, width = images.shape
     device = images.device
@@ -254,6 +258,8 @@ def build_gnm_masked_input(
     else:
         rand_vals = torch.rand((batch_size, 1, height, width), device=device)
     point_mask = (rand_vals < sparse_point_ratio).float() * render_mask
+    if exclude_hint_mask is not None:
+        point_mask = point_mask * (1.0 - exclude_hint_mask.clamp(0.0, 1.0))
 
     return masking_module.masking(images, hull_mask, images * point_mask, 10, rendered_mask=render_mask)
 

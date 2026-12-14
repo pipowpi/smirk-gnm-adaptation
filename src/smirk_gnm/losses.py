@@ -189,6 +189,57 @@ def build_midface_roi_mask_batch(
     return roi
 
 
+def crop_and_resize_midface_roi(
+    pred: Tensor,
+    target: Tensor,
+    target_ndc: Tensor,
+    out_size: int = 112,
+    pad_x: int = 18,
+    pad_top: int = 10,
+    pad_bottom: int = 16,
+) -> tuple[Tensor, Tensor]:
+    """Differentiably crop & upsample the nose+mouth midface ROI to ``(B, 3, out_size, out_size)``.
+
+    Boosts effective VGG16 and DINOv2 (patch14) spatial resolution over the lips,
+    nostrils, and nasolabial folds by ~10x (from ~2x3 patches to 8x8 patches at
+    ``out_size=112``) with zero inference overhead.
+    """
+    batch_size, _, height, width = pred.shape
+    pred_crops = []
+    target_crops = []
+    with torch.no_grad():
+        midface_pts = torch.cat([target_ndc[:, 27:36], target_ndc[:, 48:68]], dim=1)
+        midface_px = (midface_pts + 1.0) * (width / 2.0)
+        boxes = []
+        for idx in range(batch_size):
+            pts = midface_px[idx]
+            x0 = max(0, int(pts[:, 0].min().item()) - pad_x)
+            x1 = min(width, int(pts[:, 0].max().item()) + pad_x)
+            y0 = max(0, int(pts[:, 1].min().item()) - pad_top)
+            y1 = min(height, int(pts[:, 1].max().item()) + pad_bottom)
+            if (x1 - x0) < 8 or (y1 - y0) < 8:
+                x0, x1 = width // 4, (3 * width) // 4
+                y0, y1 = height // 4, (3 * height) // 4
+            boxes.append((x0, y0, x1, y1))
+
+    for idx, (x0, y0, x1, y1) in enumerate(boxes):
+        p_crop = F.interpolate(
+            pred[idx:idx + 1, :, y0:y1, x0:x1],
+            size=(out_size, out_size),
+            mode='bilinear',
+            align_corners=False,
+        )
+        t_crop = F.interpolate(
+            target[idx:idx + 1, :, y0:y1, x0:x1],
+            size=(out_size, out_size),
+            mode='bilinear',
+            align_corners=False,
+        )
+        pred_crops.append(p_crop)
+        target_crops.append(t_crop)
+    return torch.cat(pred_crops, dim=0), torch.cat(target_crops, dim=0)
+
+
 def silhouette_overshoot_loss(pred_render: Tensor, target_mask: Tensor) -> Tensor:
     """Penalize rendered GNM pixels extending outside the target face silhouette.
 
@@ -412,3 +463,79 @@ class DINOv2SemanticLoss(nn.Module):
         with torch.no_grad():
             feat_target = self.backbone(x_target)
         return (1.0 - F.cosine_similarity(feat_pred, feat_target, dim=-1)).mean()
+
+
+class DynamicGradBalancer:
+    """EMA gradient-norm balancer across Stage 2 loss groups on ``expression_encoder``.
+
+    Periodically measures each group's exact L2 gradient norm with respect to the
+    expression encoder parameters and updates per-group scalar multipliers so each
+    group contributes its target share of the total expression gradient norm, even
+    as individual losses (such as lip contact) decay across epochs.
+    """
+
+    def __init__(
+        self,
+        target_shares: dict[str, float],
+        update_interval: int = 25,
+        ema: float = 0.85,
+        min_scale: float = 0.15,
+        max_scale: float = 8.0,
+    ) -> None:
+        total = sum(float(v) for v in target_shares.values())
+        if total <= 0.0:
+            raise ValueError('target_shares must sum to a positive value')
+        self.target_shares = {k: float(v) / total for k, v in target_shares.items()}
+        self.update_interval = max(1, int(update_interval))
+        self.ema = float(ema)
+        self.min_scale = float(min_scale)
+        self.max_scale = float(max_scale)
+        self.multipliers = {k: 1.0 for k in self.target_shares}
+        self._step = 0
+
+    def maybe_update(
+        self,
+        group_losses: dict[str, Tensor],
+        params: Sequence[Tensor],
+    ) -> bool:
+        """Update EMA multipliers every ``update_interval`` steps; return True if updated."""
+        should_update = (self._step % self.update_interval) == 0
+        self._step += 1
+        if not should_update:
+            return False
+
+        trainable = [p for p in params if p.requires_grad]
+        if not trainable:
+            return False
+
+        norms: dict[str, float] = {}
+        for name, loss in group_losses.items():
+            if name not in self.target_shares or not loss.requires_grad:
+                continue
+            grads = torch.autograd.grad(
+                loss, trainable, retain_graph=True, allow_unused=True
+            )
+            sq = sum(float(g.detach().square().sum().item()) for g in grads if g is not None)
+            norm = sq ** 0.5
+            if norm > 1e-8 and torch.isfinite(torch.tensor(norm)):
+                norms[name] = norm
+
+        if len(norms) < 2:
+            return False
+
+        ref_norm = sum(norms.values()) / len(norms)
+        for name, norm in norms.items():
+            desired = (self.target_shares[name] * len(norms)) * (ref_norm / norm)
+            desired = min(max(desired, self.min_scale), self.max_scale)
+            self.multipliers[name] = self.ema * self.multipliers[name] + (1.0 - self.ema) * desired
+        return True
+
+    def combine(self, group_losses: dict[str, Tensor]) -> Tensor:
+        """Return dynamically weighted sum of ``group_losses``."""
+        total: Optional[Tensor] = None
+        for name, loss in group_losses.items():
+            w = self.multipliers.get(name, 1.0)
+            term = float(w) * loss
+            total = term if total is None else (total + term)
+        assert total is not None
+        return total
