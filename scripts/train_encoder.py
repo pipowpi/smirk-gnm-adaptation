@@ -139,6 +139,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--lr-schedule', choices=['cosine', 'constant'], default=cfg.get('lr_schedule', 'cosine'))
     parser.add_argument('--min-lr-ratio', type=float, default=cfg.get('min_lr_ratio', 0.1))
     parser.add_argument('--freeze-backbone-epochs', type=int, default=cfg.get('freeze_backbone_epochs', 2))
+    parser.add_argument('--freeze-encoder', action='store_true', default=cfg.get('freeze_encoder', False), help='Freeze all GNMEncoder weights and BatchNorm stats (for decoupled generator/adapter polish with zero 3D regression)')
     parser.add_argument('--freeze-shape', action='store_true', default=cfg.get('freeze_shape', False), help='Keep shape_encoder (backbone and head) frozen to prevent identity-expression entanglement')
     parser.add_argument('--freeze-expression-backbone', action='store_true', default=cfg.get('freeze_expression_backbone', False), help='Keep pretrained SMIRK expression_encoder backbone frozen while training its linear head')
     parser.add_argument('--augment', action='store_true', default=cfg.get('augment', False), help='Enable horizontal flip and mild color jitter on train split')
@@ -306,6 +307,7 @@ def compute_batch_losses(
     gan_weight: float = 0.0,
     generator_anchor_params: Optional[Dict[str, torch.Tensor]] = None,
     generator_anchor_weight: float = 0.0,
+    freeze_encoder: bool = False,
     teacher_encoder: Optional[torch.nn.Module] = None,
     flame: Optional[torch.nn.Module] = None,
     flame_renderer: Optional[torch.nn.Module] = None,
@@ -318,12 +320,13 @@ def compute_batch_losses(
     landmarks_68_px = batch['landmarks_68_px'].to(device)
     mp_lm_ndc_all = pixels_to_ndc(landmarks_68_px)
 
-    params = encoder(encoder_images)
-    gnm_inputs = {key: val for key, val in params.items() if key != 'camera'}
-    vertices, landmarks_3d = gnm.vertices_and_landmarks(landmark_type, **gnm_inputs)
-    gnm_out = gnm_renderer(vertices, params['camera'], landmarks=landmarks_3d)
-    gnm_render = gnm_out['rendered_img']
-    gnm_lm_ndc = gnm_out['landmarks']
+    with torch.set_grad_enabled(not freeze_encoder and torch.is_grad_enabled()):
+        params = encoder(encoder_images)
+        gnm_inputs = {key: val for key, val in params.items() if key != 'camera'}
+        vertices, landmarks_3d = gnm.vertices_and_landmarks(landmark_type, **gnm_inputs)
+        gnm_out = gnm_renderer(vertices, params['camera'], landmarks=landmarks_3d)
+        gnm_render = gnm_out['rendered_img']
+        gnm_lm_ndc = gnm_out['landmarks']
 
     exclude_hint_mask = (
         build_midface_roi_mask_batch(mp_lm_ndc_all)
@@ -353,7 +356,7 @@ def compute_batch_losses(
     )
     laplacian_loss = images.new_zeros(())
     contact_loss = images.new_zeros(())
-    need_canon = (laplacian_weight > 0.0 and laplacian_buffers is not None) or contact_weight > 0.0
+    need_canon = (not freeze_encoder) and ((laplacian_weight > 0.0 and laplacian_buffers is not None) or contact_weight > 0.0)
     if need_canon:
         zero_rot = torch.zeros_like(params['rotations'])
         zero_trans = torch.zeros_like(params['translation'])
@@ -517,7 +520,7 @@ def compute_batch_losses(
             )
 
     cycle_loss = images.new_zeros(())
-    if cycle_weight > 0.0 and (cycle_bank is not None or images.shape[0] > 1):
+    if (not freeze_encoder) and cycle_weight > 0.0 and (cycle_bank is not None or images.shape[0] > 1):
         with torch.no_grad():
             if cycle_bank is not None:
                 if mask_seed is not None:
@@ -640,6 +643,13 @@ def main() -> None:
                 flush=True,
             )
             args.stage1_anchor_weight = 0.0
+    if args.freeze_encoder:
+        if args.cycle_weight > 0.0:
+            print('freeze_encoder enabled: forcing cycle_weight=0.0 (encoder is frozen)', flush=True)
+            args.cycle_weight = 0.0
+        if args.dynamic_grad_balance:
+            print('freeze_encoder enabled: disabling dynamic_grad_balance (encoder is frozen)', flush=True)
+            args.dynamic_grad_balance = False
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
@@ -744,7 +754,10 @@ def main() -> None:
     if args.unfreeze_generator:
         for param in generator.parameters():
             param.requires_grad_(True)
-        print(f'Unfroze SmirkGenerator for joint fine-tuning (lr={args.generator_lr:g})', flush=True)
+        mode_str = 'decoupled frozen-encoder polish' if args.freeze_encoder else 'joint fine-tuning'
+        print(f'Unfroze SmirkGenerator for {mode_str} (lr={args.generator_lr:g})', flush=True)
+    if args.freeze_encoder and not args.unfreeze_generator and clay_adapter is None:
+        raise ValueError('--freeze-encoder requires --unfreeze-generator or --use-clay-adapter (or a checkpoint with ClayAdapter)')
 
     discriminator: Optional[PatchGANDiscriminator] = None
     disc_optimizer: Optional[torch.optim.Optimizer] = None
@@ -764,6 +777,7 @@ def main() -> None:
     if (
         args.stage == 'selfsup'
         and args.resume is not None
+        and not args.freeze_encoder
         and (args.stage1_anchor_weight > 0.0 or (args.cycle_weight > 0.0 and args.cycle_bank is None))
     ):
         anchor_encoder = copy.deepcopy(encoder).to(device).eval()
@@ -866,6 +880,7 @@ def main() -> None:
         'lr_schedule': args.lr_schedule,
         'min_lr_ratio': args.min_lr_ratio,
         'freeze_backbone_epochs': args.freeze_backbone_epochs,
+        'freeze_encoder': args.freeze_encoder,
         'freeze_shape': args.freeze_shape,
         'freeze_expression_backbone': args.freeze_expression_backbone,
         'augment': args.augment,
@@ -912,6 +927,7 @@ def main() -> None:
         'architecture': 'GNMEncoder (3x MobileNetV3-Large) + Apache-2.0 GNM (hockey_mask, 8870 tris)',
         'restrict_facial_dims': not args.full_dims,
         'active_dims': '170 facial id + 350 regional expr + 6 pose/cam' if not args.full_dims else '253 id + 383 expr + 6 pose/cam',
+        'freeze_encoder': args.freeze_encoder,
         'freeze_shape': args.freeze_shape,
         'freeze_expression_backbone': args.freeze_expression_backbone,
         'unfreeze_generator': args.unfreeze_generator,
@@ -956,15 +972,23 @@ def main() -> None:
     )
 
     # Create a single persistent Adam optimizer so head moments are preserved when backbones unfreeze.
-    start_unfrozen = args.freeze_backbone_epochs <= 0
-    encoder.set_backbones_trainable(start_unfrozen)
-    if args.freeze_shape:
-        encoder.shape_encoder.requires_grad_(False)
-        encoder.shape_encoder.eval()
-    if args.freeze_expression_backbone:
-        encoder.expression_encoder.encoder.requires_grad_(False)
-        encoder.expression_encoder.encoder.eval()
-    initial_groups = encoder.parameter_groups(args.head_lr, args.backbone_lr)
+    start_unfrozen = (not args.freeze_encoder) and (args.freeze_backbone_epochs <= 0)
+    if args.freeze_encoder:
+        encoder.requires_grad_(False)
+        encoder.eval()
+        initial_groups = []
+        backbones_added_to_optimizer = True
+        print('Froze all GNMEncoder parameters & BatchNorm stats (3D geometry locked)', flush=True)
+    else:
+        encoder.set_backbones_trainable(start_unfrozen)
+        if args.freeze_shape:
+            encoder.shape_encoder.requires_grad_(False)
+            encoder.shape_encoder.eval()
+        if args.freeze_expression_backbone:
+            encoder.expression_encoder.encoder.requires_grad_(False)
+            encoder.expression_encoder.encoder.eval()
+        initial_groups = encoder.parameter_groups(args.head_lr, args.backbone_lr)
+        backbones_added_to_optimizer = start_unfrozen
     if args.unfreeze_generator:
         initial_groups.append({'params': list(generator.parameters()), 'lr': args.generator_lr})
     if clay_adapter is not None:
@@ -972,7 +996,6 @@ def main() -> None:
     for group in initial_groups:
         group['base_lr'] = group['lr']
     optimizer = torch.optim.Adam(initial_groups)
-    backbones_added_to_optimizer = start_unfrozen
 
     if args.stage == 'selfsup' and args.adapt_generator_epochs > 0:
         print(
@@ -1049,8 +1072,19 @@ def main() -> None:
 
     for epoch in range(1, args.epochs + 1):
         epoch_start = time.perf_counter()
-        backbones_unfrozen = epoch > args.freeze_backbone_epochs
-        encoder.train()
+        backbones_unfrozen = (not args.freeze_encoder) and (epoch > args.freeze_backbone_epochs)
+        if args.freeze_encoder:
+            encoder.eval()
+            encoder.requires_grad_(False)
+        else:
+            encoder.train()
+            encoder.set_backbones_trainable(backbones_unfrozen)
+            if args.freeze_shape:
+                encoder.shape_encoder.requires_grad_(False)
+                encoder.shape_encoder.eval()
+            if args.freeze_expression_backbone:
+                encoder.expression_encoder.encoder.requires_grad_(False)
+                encoder.expression_encoder.encoder.eval()
         if args.unfreeze_generator:
             generator.train()
             if args.freeze_generator_norms:
@@ -1059,13 +1093,6 @@ def main() -> None:
             clay_adapter.train()
         if discriminator is not None:
             discriminator.train()
-        encoder.set_backbones_trainable(backbones_unfrozen)
-        if args.freeze_shape:
-            encoder.shape_encoder.requires_grad_(False)
-            encoder.shape_encoder.eval()
-        if args.freeze_expression_backbone:
-            encoder.expression_encoder.encoder.requires_grad_(False)
-            encoder.expression_encoder.encoder.eval()
 
         if backbones_unfrozen and not backbones_added_to_optimizer:
             all_groups = encoder.parameter_groups(args.head_lr, args.backbone_lr)
@@ -1133,6 +1160,7 @@ def main() -> None:
                 gan_weight=args.gan_weight,
                 generator_anchor_params=generator_anchor_params,
                 generator_anchor_weight=args.generator_anchor_weight,
+                freeze_encoder=args.freeze_encoder,
                 teacher_encoder=teacher_encoder,
                 flame=flame,
                 flame_renderer=flame_renderer,
@@ -1141,7 +1169,8 @@ def main() -> None:
             if not torch.isfinite(loss):
                 raise RuntimeError(f'Nonfinite training loss at epoch {epoch}, step {train_steps}')
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(encoder.parameters(), 1.0, error_if_nonfinite=True)
+            if not args.freeze_encoder:
+                torch.nn.utils.clip_grad_norm_(encoder.parameters(), 1.0, error_if_nonfinite=True)
             if args.unfreeze_generator:
                 torch.nn.utils.clip_grad_norm_(generator.parameters(), 1.0, error_if_nonfinite=True)
             if clay_adapter is not None:
