@@ -120,7 +120,8 @@ smirk-gnm/
 
 ## Documentation
 
-- [Technical Report (`docs/REPORT.md`)](docs/REPORT.md): Method, equations, full quantitative tables, and limitations.
+- [Final Report PDF (`docs/report/SMIRK_GNM_Final_Report.pdf`)](docs/report/SMIRK_GNM_Final_Report.pdf) & [Presentation Slides (`docs/report/SMIRK_GNM_Final_Presentation.pptx`)](docs/report/SMIRK_GNM_Final_Presentation.pptx)
+- [Technical Report (`docs/REPORT.md`)](docs/REPORT.md): Concise GitHub summary of method, equations, results, and ablations.
 - [Experiment & Figure Registry (`docs/EXPERIMENT_LOG.md`)](docs/EXPERIMENT_LOG.md): Full provenance table for every training run, eval script, and figure.
 - [Engineering Ledger (`docs/engineering_log.json`)](docs/engineering_log.json): Machine-readable log of design decisions, runs, and bug fixes.
 

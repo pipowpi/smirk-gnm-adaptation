@@ -40,7 +40,6 @@ Thumbs.db
 
 # Local deliverables & raw evaluation dumps (may contain machine-specific paths)
 docs/SMIRK_GNM_Project_Overview.pdf
-docs/report/*.pptx
 docs/results/smirk_benchmark/
 docs/results/ablation_compare/
 docs/results/stage1_teacher_expressive/
