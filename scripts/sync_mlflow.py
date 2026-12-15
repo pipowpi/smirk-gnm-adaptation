@@ -102,6 +102,17 @@ EXTERNAL_ARTIFACT_RULES: Dict[str, List[str]] = {
     'fig1_pareto_2d_vs_3d.png': ['stage2_contact_w100_lap150_10ep'],
     'fig2_region_nme_and_paired_ci.png': ['stage2_contact_w100_lap150_10ep', 'SMIRK-FLAME'],
     'fig3_latency_and_shape_invariance.png': ['stage2_contact_w100_lap150_10ep', 'SMIRK-FLAME'],
+    'gnm_mediapipe_68_verify.png': ['stage2_native_mp68_spectral_sap2_5ep'],
+    'native_mp68_ep1_check.png': ['stage2_native_mp68_spectral_sap2_5ep'],
+    'native_mp68_ep5_check.png': ['stage2_native_mp68_spectral_sap2_5ep'],
+    'native_mp68_gan_gallery.png': [
+        'opt2_native_mp68_frozen_enc_gan_4ep',
+        'opt2_trackC_plus_frozen_enc_gan_4ep',
+    ],
+    'native_mp68_gan_sharp_gallery.png': [
+        'opt2_native_mp68_frozen_enc_gan_sharp_4ep',
+        'opt2_trackC_plus_frozen_enc_gan_4ep',
+    ],
 }
 
 IMAGE_EXTENSIONS = {'.png', '.jpg', '.jpeg'}

@@ -60,6 +60,18 @@
       ],
       "tradeoff": "Cuts closed-contact 3D depth shear by ~3x and improves OOD CelebA+FFHQ generalization and FEED Mouth L1 over unregularized Stage 2 while retaining full macro-expression amplitude and real-time inference speed.",
       "commit": "e85b7d8"
+    },
+    {
+      "id": "DEC-006",
+      "date": "2026-12-14",
+      "topic": "Decoupled frozen-encoder ClayAdapter + PatchGAN polish vs. joint unfrozen generator and live-demo flagship selection",
+      "choice": "Keep 3D geometry training decoupled from generator adaptation (--freeze-encoder --unfreeze-generator with ClayAdapter ch=32 and spectral-norm PatchGANDiscriminator), and crown opt2_trackC_plus_frozen_enc_gan_4ep (TrackC+GAN) as the Dec 15 live-demo flagship over NativeMP68+GAN-Sharp.",
+      "alternatives": [
+        "Joint unfrozen SmirkGenerator + encoder training (stage2_clean_smirk_spectral_sap2_5ep; killed at Ep 3 after 2D generator shortcut worsened 3D val_lm every epoch 0.00209->0.00231)",
+        "Single-pose neutral native MediaPipe-68 + decoupled GAN sharp polish (opt2_native_mp68_frozen_enc_gan_sharp_4ep; stronger brow/open-mouth range, but 100%-zoom audit showed a small closed-lip parting slit on OOD-1/OOD-2 clay and softer/shifted Michael identity)"
+      ],
+      "tradeoff": "TrackC+GAN locks Track C 3D geometry bit-for-bit (2.37/5.37 mm CelebA, 2.51/5.71 mm FEED, 3.05-3.06 ms/img) while delivering the sharpest identity-faithful 2D recon (-0.00447/-0.00466 Face L1, 25.60/27.77 dB PSNR, 0.3552/0.2976 blind AlexNet vs FLAME 0.4066/0.3499) and zero OOD closed-lip gap. Multi-pose canonical_face_model.obj registration for native MediaPipe-68 is deferred to Phase 2.",
+      "commit": "142c2c6"
     }
   ],
   "steps": [
@@ -386,6 +398,15 @@
       "ref": "main",
       "summary": "Added docs/EXPERIMENT_LOG.md mapping every training run, evaluation table, and tracked figure in docs/results/ to its exact dataset, parameter class, hyperparameters, target/ground truth, and script/config; cleaned .gitignore for local presentation binaries and raw server eval JSONs.",
       "reason": "Guarantee full auditability and clean Git status ahead of final report submission and presentation."
+    },
+    {
+      "id": "STEP-037",
+      "date": "2026-12-14",
+      "type": "experiment",
+      "commit": "142c2c6",
+      "ref": "exp/option2-adapter-gan-sapiens2",
+      "summary": "Completed Option 2 post-report extension suite (ClayAdapter ch=32, spectral-norm PatchGANDiscriminator, decoupled --freeze-encoder polish, Sapiens 2 0.1b cross-GPU offloading, Graph-Fourier spectral prior power=0.75, and native MediaPipe-68 barycentric regressor): (1) opt2_trackC_plus_frozen_enc_gan_4ep (TrackC+GAN, 4 ep, val_total 0.10059->0.09985, val_recon=0.04015, val_sem=0.0278) achieved N=300 CelebA+FFHQ Face L1 0.04548 (-0.00447 vs FLAME), Mouth L1 0.04594, PSNR 25.60 dB, SSIM 0.8476, Blind AlexNet 0.3552 (vs 0.4066), 3.05 ms/img and FEED Face L1 0.03533 (-0.00466), Mouth L1 0.04168, PSNR 27.77 dB, SSIM 0.8770, Blind AlexNet 0.2976 (vs 0.3499), 3.06 ms/img with Track C 3D bit-for-bit locked; (2) killed stage2_clean_smirk_spectral_sap2_5ep after Ep 3 due to joint unfrozen-generator 2D shortcut (val_lm worsened 0.00209->0.00231); (3) completed 5-ep Stage 2A stage2_native_mp68_spectral_sap2_5ep (val_brow dropped >4x 0.01315->0.00318, val_lm=0.00196, val_lip=0.00081, val_cnt=5.17e-6); (4) completed 4-ep Stage 2B conservative (opt2_native_mp68_frozen_enc_gan_4ep, Ep 3 best val_total=0.16027, val_recon=0.04000) and sharpness-matched (opt2_native_mp68_frozen_enc_gan_sharp_4ep, Ep 3 best val_total=0.16073, val_recon=0.04004, val_sem=0.0290) runs with TMPDIR=/tmp. Native 100%-zoom visual audit confirmed TrackC+GAN as the #1 live-demo flagship.",
+      "reason": "Evaluate decoupled neural-renderer polish and native Apache-2.0 MediaPipe-68 supervision while enforcing honest 100%-zoom visual verification before tomorrow's live demo."
     }
   ],
   "bugs": [
@@ -550,6 +571,15 @@
       "fix": "Switched torch.cdist() calls in scripts/eval_encoder.py to compute_mode=donot_use_mm_for_euclid_dist for exact Euclidean distances.",
       "commit": "4db969d",
       "regression_test": "tests/test_eval_metrics.py"
+    },
+    {
+      "id": "BUG-019",
+      "date": "2026-12-14",
+      "symptom": "NativeMP68+GAN-Sharp showed a subtle dark closed-lip parting slit on OOD-1/OOD-2 clay and softer/identity-shifted Michael 2D recon when inspected at 100% native resolution (masked when viewing 1568x1822 gallery downscaled).",
+      "root_cause": "Single-pose neutral MediaPipe-68 barycentric baking projects inner-lip landmarks onto a closed-mouth neutral mesh surface, and Stage 2A shape/ClayAdapter drift slightly softened OOD identity relative to locked Track C.",
+      "fix": "Adopted mandatory 100% native-resolution crop inspection for OOD faces, retained opt2_trackC_plus_frozen_enc_gan_4ep (TrackC+GAN) as the live-demo flagship, and deferred multi-pose canonical_face_model.obj registration to Phase 2.",
+      "commit": "142c2c6",
+      "regression_test": "scripts/make_comparison_gallery.py"
     }
   ]
 }
