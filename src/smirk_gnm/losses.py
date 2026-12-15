@@ -242,6 +242,57 @@ def crop_and_resize_midface_roi(
     return torch.cat(pred_crops, dim=0), torch.cat(target_crops, dim=0)
 
 
+def crop_and_resize_upper_face_roi(
+    pred: Tensor,
+    target: Tensor,
+    target_ndc: Tensor,
+    out_size: int = 224,
+    pad_x: int = 16,
+    pad_top: int = 18,
+    pad_bottom: int = 10,
+) -> tuple[Tensor, Tensor]:
+    """Differentiably crop & upsample the brows+eyes+glabella ROI to ``(B, 3, out_size, out_size)``.
+
+    Pairs with :func:`crop_and_resize_midface_roi` to give frozen Sapiens2 high
+    spatial token density over brow furrows, eyelid creases, and squints without
+    any extra inference latency.
+    """
+    batch_size, _, height, width = pred.shape
+    pred_crops = []
+    target_crops = []
+    with torch.no_grad():
+        upper_pts = torch.cat([target_ndc[:, 17:30], target_ndc[:, 36:48]], dim=1)
+        upper_px = (upper_pts + 1.0) * (width / 2.0)
+        boxes = []
+        for idx in range(batch_size):
+            pts = upper_px[idx]
+            x0 = max(0, int(pts[:, 0].min().item()) - pad_x)
+            x1 = min(width, int(pts[:, 0].max().item()) + pad_x)
+            y0 = max(0, int(pts[:, 1].min().item()) - pad_top)
+            y1 = min(height, int(pts[:, 1].max().item()) + pad_bottom)
+            if (x1 - x0) < 8 or (y1 - y0) < 8:
+                x0, x1 = width // 6, (5 * width) // 6
+                y0, y1 = height // 6, (3 * height) // 5
+            boxes.append((x0, y0, x1, y1))
+
+    for idx, (x0, y0, x1, y1) in enumerate(boxes):
+        p_crop = F.interpolate(
+            pred[idx:idx + 1, :, y0:y1, x0:x1],
+            size=(out_size, out_size),
+            mode='bilinear',
+            align_corners=False,
+        )
+        t_crop = F.interpolate(
+            target[idx:idx + 1, :, y0:y1, x0:x1],
+            size=(out_size, out_size),
+            mode='bilinear',
+            align_corners=False,
+        )
+        pred_crops.append(p_crop)
+        target_crops.append(t_crop)
+    return torch.cat(pred_crops, dim=0), torch.cat(target_crops, dim=0)
+
+
 def silhouette_overshoot_loss(pred_render: Tensor, target_mask: Tensor) -> Tensor:
     """Penalize rendered GNM pixels extending outside the target face silhouette.
 
@@ -747,6 +798,7 @@ class Sapiens2FeatureLoss(nn.Module):
         img_size: int = 224,
         patch_size: int = 16,
         backbone: Optional[nn.Module] = None,
+        mask_weighted_tokens: bool = False,
     ) -> None:
         super().__init__()
         if img_size % patch_size != 0:
@@ -766,6 +818,7 @@ class Sapiens2FeatureLoss(nn.Module):
         for param in self.backbone.parameters():
             param.requires_grad_(False)
         self.img_size = int(img_size)
+        self.mask_weighted_tokens = bool(mask_weighted_tokens)
         self.register_buffer('mean', torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
         self.register_buffer('std', torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
 
@@ -781,17 +834,41 @@ class Sapiens2FeatureLoss(nn.Module):
         return feat
 
     @staticmethod
-    def _cosine_feature_distance(feat_pred: Tensor, feat_target: Tensor) -> Tensor:
+    def _cosine_feature_distance(
+        feat_pred: Tensor,
+        feat_target: Tensor,
+        token_mask: Optional[Tensor] = None,
+    ) -> Tensor:
         if feat_pred.ndim == 4:
             # (B, C, H, W): combine spatial patch cosine distance with global-pooled cosine distance.
-            spatial = (1.0 - F.cosine_similarity(feat_pred, feat_target, dim=1)).mean()
-            pooled_p = feat_pred.mean(dim=(2, 3))
-            pooled_t = feat_target.mean(dim=(2, 3))
+            cos_map = 1.0 - F.cosine_similarity(feat_pred, feat_target, dim=1)  # (B, H, W)
+            if token_mask is not None:
+                w = F.interpolate(token_mask.float(), size=feat_pred.shape[-2:], mode='area').clamp_min(0.0)  # (B, 1, H, W)
+                w_sum = w.sum(dim=(2, 3), keepdim=True).clamp_min(1e-6)
+                spatial = ((cos_map * w.squeeze(1)).sum(dim=(1, 2)) / w_sum.squeeze(-1).squeeze(-1).squeeze(1)).mean()
+                pooled_p = (feat_pred * w).sum(dim=(2, 3)) / w_sum.squeeze(-1).squeeze(-1)
+                pooled_t = (feat_target * w).sum(dim=(2, 3)) / w_sum.squeeze(-1).squeeze(-1)
+            else:
+                spatial = cos_map.mean()
+                pooled_p = feat_pred.mean(dim=(2, 3))
+                pooled_t = feat_target.mean(dim=(2, 3))
             global_d = (1.0 - F.cosine_similarity(pooled_p, pooled_t, dim=-1)).mean()
             return 0.5 * (spatial + global_d)
         if feat_pred.ndim == 3:
             # (B, N, D): combine per-token cosine distance with mean-pooled cosine distance.
-            token_d = (1.0 - F.cosine_similarity(feat_pred, feat_target, dim=-1)).mean()
+            cos_tok = 1.0 - F.cosine_similarity(feat_pred, feat_target, dim=-1)  # (B, N)
+            if token_mask is not None:
+                n_tok = int(feat_pred.shape[1])
+                side = int(round(n_tok ** 0.5))
+                if side * side == n_tok:
+                    w = F.interpolate(token_mask.float(), size=(side, side), mode='area').flatten(1).clamp_min(0.0)  # (B, N)
+                    w_sum = w.sum(dim=1, keepdim=True).clamp_min(1e-6)
+                    token_d = ((cos_tok * w).sum(dim=1) / w_sum.squeeze(1)).mean()
+                    pooled_p = (feat_pred * w.unsqueeze(-1)).sum(dim=1) / w_sum
+                    pooled_t = (feat_target * w.unsqueeze(-1)).sum(dim=1) / w_sum
+                    global_d = (1.0 - F.cosine_similarity(pooled_p, pooled_t, dim=-1)).mean()
+                    return 0.5 * (token_d + global_d)
+            token_d = cos_tok.mean()
             global_d = (1.0 - F.cosine_similarity(feat_pred.mean(dim=1), feat_target.mean(dim=1), dim=-1)).mean()
             return 0.5 * (token_d + global_d)
         return (1.0 - F.cosine_similarity(feat_pred, feat_target, dim=-1)).mean()
@@ -812,6 +889,7 @@ class Sapiens2FeatureLoss(nn.Module):
             target = F.interpolate(target, size=(self.img_size, self.img_size), mode='bilinear', align_corners=False)
         x_pred = (pred - self.mean) / self.std
         x_target = (target - self.mean) / self.std
+        token_mask = mask if (self.mask_weighted_tokens and mask is not None) else None
 
         if pred.is_cuda:
             amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
@@ -819,10 +897,10 @@ class Sapiens2FeatureLoss(nn.Module):
                 feat_pred = self._extract_feature_tensor(self.backbone(x_pred))
                 with torch.no_grad():
                     feat_target = self._extract_feature_tensor(self.backbone(x_target))
-            dist = self._cosine_feature_distance(feat_pred.float(), feat_target.float())
+            dist = self._cosine_feature_distance(feat_pred.float(), feat_target.float(), token_mask=token_mask)
         else:
             feat_pred = self._extract_feature_tensor(self.backbone(x_pred))
             with torch.no_grad():
                 feat_target = self._extract_feature_tensor(self.backbone(x_target))
-            dist = self._cosine_feature_distance(feat_pred, feat_target)
+            dist = self._cosine_feature_distance(feat_pred, feat_target, token_mask=token_mask)
         return dist.to(orig_device) if dist.device != orig_device else dist

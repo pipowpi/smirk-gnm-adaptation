@@ -55,6 +55,7 @@ from smirk_gnm.losses import (
     compute_spectral_expression_weights,
     contact_geometry_loss,
     crop_and_resize_midface_roi,
+    crop_and_resize_upper_face_roi,
     default_landmark_weights,
     freeze_norm_layers,
     generator_weight_anchor_loss,
@@ -128,7 +129,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--gan-weight', type=float, default=cfg.get('gan_weight', 0.0), help='Weight for spectral-norm PatchGAN hinge adversarial loss on gnm_recon')
     parser.add_argument('--gan-lr', type=float, default=cfg.get('gan_lr', 1e-4), help='Learning rate for PatchGANDiscriminator when --gan-weight > 0')
     parser.add_argument('--sapiens2-weight', type=float, default=cfg.get('sapiens2_weight', 0.0), help='Weight for frozen Meta Sapiens2 human-centric feature cosine loss on gnm_recon')
-    parser.add_argument('--sapiens2-roi-weight', type=float, default=cfg.get('sapiens2_roi_weight', 0.0), help='Weight for zoomed midface ROI Meta Sapiens2 feature cosine loss')
+    parser.add_argument('--sapiens2-roi-weight', type=float, default=cfg.get('sapiens2_roi_weight', 0.0), help='Weight for zoomed midface ROI Meta Sapiens2 feature cosine loss (cropped directly at --sapiens2-img-size)')
+    parser.add_argument('--sapiens2-upper-roi-weight', type=float, default=cfg.get('sapiens2_upper_roi_weight', 0.0), help='Weight for zoomed upper-face (brows+eyes+glabella) ROI Meta Sapiens2 feature cosine loss')
+    parser.add_argument('--sapiens2-mask-weighted-tokens', action='store_true', default=cfg.get('sapiens2_mask_weighted_tokens', False), help='Weight full-frame Sapiens2 spatial/global cosine distance by the downsampled face mask to avoid background token dilution')
     parser.add_argument('--sapiens2-arch', type=str, default=cfg.get('sapiens2_arch', 'sapiens2_0.1b'), help='Sapiens2 backbone architecture name (e.g. sapiens2_0.1b, sapiens2_0.4b)')
     parser.add_argument('--sapiens2-checkpoint', type=Path, default=Path(cfg['sapiens2_checkpoint']) if cfg.get('sapiens2_checkpoint') else None, help='Path to local Sapiens2 .safetensors or .pt checkpoint')
     parser.add_argument('--sapiens2-code-path', type=Path, default=Path(cfg['sapiens2_code_path']) if cfg.get('sapiens2_code_path') else None, help='Optional path to standalone sapiens2.py (defaults to sibling of --sapiens2-checkpoint)')
@@ -313,6 +316,7 @@ def compute_batch_losses(
     sapiens2_loss_fn: Optional[torch.nn.Module] = None,
     sapiens2_weight: float = 0.0,
     sapiens2_roi_weight: float = 0.0,
+    sapiens2_upper_roi_weight: float = 0.0,
     discriminator: Optional[torch.nn.Module] = None,
     gan_weight: float = 0.0,
     generator_anchor_params: Optional[Dict[str, torch.Tensor]] = None,
@@ -419,20 +423,35 @@ def compute_batch_losses(
     roi_perceptual = images.new_zeros(())
     roi_semantic = images.new_zeros(())
     roi_sapiens2 = images.new_zeros(())
+    upper_roi_sapiens2 = images.new_zeros(())
+    pred_roi_cached: Optional[torch.Tensor] = None
+    target_roi_cached: Optional[torch.Tensor] = None
     if (
         (roi_perceptual_weight > 0.0 and perceptual_loss_fn is not None)
         or (roi_semantic_weight > 0.0 and semantic_loss_fn is not None)
-        or (sapiens2_roi_weight > 0.0 and sapiens2_loss_fn is not None)
     ):
-        pred_roi, target_roi = crop_and_resize_midface_roi(
+        pred_roi_cached, target_roi_cached = crop_and_resize_midface_roi(
             gnm_recon, images, mp_lm_ndc_all, out_size=roi_crop_size
         )
         if roi_perceptual_weight > 0.0 and perceptual_loss_fn is not None:
-            roi_perceptual = perceptual_loss_fn(pred_roi, target_roi)
+            roi_perceptual = perceptual_loss_fn(pred_roi_cached, target_roi_cached)
         if roi_semantic_weight > 0.0 and semantic_loss_fn is not None:
-            roi_semantic = semantic_loss_fn(pred_roi, target_roi)
-        if sapiens2_roi_weight > 0.0 and sapiens2_loss_fn is not None:
-            roi_sapiens2 = sapiens2_loss_fn(pred_roi, target_roi)
+            roi_semantic = semantic_loss_fn(pred_roi_cached, target_roi_cached)
+    if sapiens2_roi_weight > 0.0 and sapiens2_loss_fn is not None:
+        sap2_size = int(getattr(sapiens2_loss_fn, 'img_size', 224))
+        if pred_roi_cached is not None and target_roi_cached is not None and roi_crop_size == sap2_size:
+            pred_sap2_roi, target_sap2_roi = pred_roi_cached, target_roi_cached
+        else:
+            pred_sap2_roi, target_sap2_roi = crop_and_resize_midface_roi(
+                gnm_recon, images, mp_lm_ndc_all, out_size=sap2_size
+            )
+        roi_sapiens2 = sapiens2_loss_fn(pred_sap2_roi, target_sap2_roi)
+    if sapiens2_upper_roi_weight > 0.0 and sapiens2_loss_fn is not None:
+        sap2_size = int(getattr(sapiens2_loss_fn, 'img_size', 224))
+        pred_upper_roi, target_upper_roi = crop_and_resize_upper_face_roi(
+            gnm_recon, images, mp_lm_ndc_all, out_size=sap2_size
+        )
+        upper_roi_sapiens2 = sapiens2_loss_fn(pred_upper_roi, target_upper_roi)
 
     gan_g_loss = images.new_zeros(())
     if discriminator is not None and gan_weight > 0.0:
@@ -593,6 +612,7 @@ def compute_batch_losses(
         + roi_semantic_weight * roi_semantic
         + sapiens2_weight * recon_sapiens2
         + sapiens2_roi_weight * roi_sapiens2
+        + sapiens2_upper_roi_weight * upper_roi_sapiens2
         + gan_weight * gan_g_loss
     )
     lm_group = (
@@ -626,6 +646,7 @@ def compute_batch_losses(
         'roi_semantic': float(roi_semantic.item()),
         'sapiens2': float(recon_sapiens2.item()),
         'roi_sapiens2': float(roi_sapiens2.item()),
+        'upper_roi_sapiens2': float(upper_roi_sapiens2.item()),
         'gan_g': float(gan_g_loss.item()),
         'gen_anchor': float(gen_anchor_loss.item()),
         'lm_mse': float(lm_mse.item()),
@@ -777,18 +798,25 @@ def main() -> None:
         semantic_loss_fn = DINOv2SemanticLoss().to(device).eval()
 
     sapiens2_loss_fn: Optional[torch.nn.Module] = None
-    if args.sapiens2_weight > 0.0 or args.sapiens2_roi_weight > 0.0:
+    sap2_enabled = (
+        args.sapiens2_weight > 0.0
+        or args.sapiens2_roi_weight > 0.0
+        or args.sapiens2_upper_roi_weight > 0.0
+    )
+    if sap2_enabled:
         if args.sapiens2_checkpoint is None:
-            raise ValueError('--sapiens2-checkpoint is required when --sapiens2-weight or --sapiens2-roi-weight > 0')
+            raise ValueError('--sapiens2-checkpoint is required when any Sapiens2 loss weight > 0')
         sap2_device = torch.device(args.sapiens2_device) if args.sapiens2_device else device
         sapiens2_loss_fn = Sapiens2FeatureLoss(
             checkpoint_path=args.sapiens2_checkpoint.resolve(),
             arch=args.sapiens2_arch,
             code_path=args.sapiens2_code_path.resolve() if args.sapiens2_code_path is not None else None,
             img_size=args.sapiens2_img_size,
+            mask_weighted_tokens=args.sapiens2_mask_weighted_tokens,
         ).to(sap2_device).eval()
         print(
             f'Loaded frozen Sapiens2FeatureLoss ({args.sapiens2_arch}, img_size={args.sapiens2_img_size}, '
+            f'mask_weighted_tokens={args.sapiens2_mask_weighted_tokens}, '
             f'device={sap2_device}) from {args.sapiens2_checkpoint}',
             flush=True,
         )
@@ -958,8 +986,10 @@ def main() -> None:
         'gan_lr': args.gan_lr if args.gan_weight > 0.0 else None,
         'sapiens2_weight': args.sapiens2_weight,
         'sapiens2_roi_weight': args.sapiens2_roi_weight,
-        'sapiens2_arch': args.sapiens2_arch if (args.sapiens2_weight > 0.0 or args.sapiens2_roi_weight > 0.0) else None,
-        'sapiens2_img_size': args.sapiens2_img_size if (args.sapiens2_weight > 0.0 or args.sapiens2_roi_weight > 0.0) else None,
+        'sapiens2_upper_roi_weight': args.sapiens2_upper_roi_weight,
+        'sapiens2_mask_weighted_tokens': args.sapiens2_mask_weighted_tokens,
+        'sapiens2_arch': args.sapiens2_arch if sap2_enabled else None,
+        'sapiens2_img_size': args.sapiens2_img_size if sap2_enabled else None,
         'head_lr': args.head_lr,
         'backbone_lr': args.backbone_lr,
         'lr_schedule': args.lr_schedule,
@@ -1248,6 +1278,7 @@ def main() -> None:
                 sapiens2_loss_fn=sapiens2_loss_fn,
                 sapiens2_weight=args.sapiens2_weight,
                 sapiens2_roi_weight=args.sapiens2_roi_weight,
+                sapiens2_upper_roi_weight=args.sapiens2_upper_roi_weight,
                 discriminator=discriminator,
                 gan_weight=args.gan_weight,
                 generator_anchor_params=generator_anchor_params,
@@ -1343,6 +1374,7 @@ def main() -> None:
                     sapiens2_loss_fn=sapiens2_loss_fn,
                     sapiens2_weight=args.sapiens2_weight,
                     sapiens2_roi_weight=args.sapiens2_roi_weight,
+                    sapiens2_upper_roi_weight=args.sapiens2_upper_roi_weight,
                     generator_anchor_params=generator_anchor_params,
                     generator_anchor_weight=args.generator_anchor_weight,
                     mp_regressor=mp_regressor,
@@ -1409,6 +1441,7 @@ def main() -> None:
                         sapiens2_loss_fn=sapiens2_loss_fn,
                         sapiens2_weight=args.sapiens2_weight,
                         sapiens2_roi_weight=args.sapiens2_roi_weight,
+                        sapiens2_upper_roi_weight=args.sapiens2_upper_roi_weight,
                         generator_anchor_params=generator_anchor_params,
                         generator_anchor_weight=args.generator_anchor_weight,
                         mp_regressor=mp_regressor,
@@ -1477,6 +1510,7 @@ def main() -> None:
                 + (f' val_rois={val_avg["roi_semantic"]:.4f}' if args.roi_semantic_weight > 0.0 else '')
                 + (f' val_sap2={val_avg["sapiens2"]:.4f}' if args.sapiens2_weight > 0.0 else '')
                 + (f' val_roisap2={val_avg["roi_sapiens2"]:.4f}' if args.sapiens2_roi_weight > 0.0 else '')
+                + (f' val_upsap2={val_avg["upper_roi_sapiens2"]:.4f}' if args.sapiens2_upper_roi_weight > 0.0 else '')
                 + (f' tr_ganD={train_avg.get("gan_d", 0.0):.3f}' if args.gan_weight > 0.0 else '')
                 + (f' val_ganc={val_avg["gen_anchor"]:.2e}' if args.generator_anchor_weight > 0.0 else '')
                 + (f' val_lap={val_avg["laplacian"]:.2e}' if args.laplacian_weight > 0.0 else '')
