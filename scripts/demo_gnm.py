@@ -21,6 +21,7 @@ from skimage.transform import estimate_transform, warp
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / 'src'))
 
+from smirk_gnm.clay_adapter import ClayAdapter
 from smirk_gnm.constants import SMIRK_IMAGE_SIZE
 from smirk_gnm.dataset import build_gnm_masked_input
 from smirk_gnm.env import resolve_project_paths
@@ -156,10 +157,18 @@ def main() -> None:
     encoder = GNMEncoder(gnm, initial_camera, restrict_facial_dims=restrict_dims).to(device).eval()
     encoder.load_state_dict(enc_ckpt.get('encoder_state_dict', enc_ckpt), strict=True)
 
+    clay_adapter: Optional[ClayAdapter] = None
+    if 'clay_adapter_state_dict' in enc_ckpt:
+        ch = int(enc_ckpt.get('clay_adapter_channels', 32))
+        clay_adapter = ClayAdapter(hidden_channels=ch).to(device).eval()
+        clay_adapter.load_state_dict(enc_ckpt['clay_adapter_state_dict'], strict=True)
+
     generator: Optional[torch.nn.Module] = None
     if args.use_smirk_generator:
         smirk_ckpt = load_torch_checkpoint(args.checkpoint.resolve())
         generator = load_frozen_smirk_generator(smirk_ckpt, device)
+        if 'generator_state_dict' in enc_ckpt:
+            generator.load_state_dict(enc_ckpt['generator_state_dict'], strict=True)
 
     for image_path in input_files:
         orig_bgr = cv2.imread(str(image_path))
@@ -203,7 +212,8 @@ def main() -> None:
                 image_tensor, lm_tensor, rendered, create_mask, masking_module,
                 deterministic_seed=42,
             )
-            reconstructed = generator(torch.cat([rendered, masked_input], dim=1))
+            gen_clay = clay_adapter(rendered) if clay_adapter is not None else rendered
+            reconstructed = generator(torch.cat([gen_clay, masked_input], dim=1))
             recon_bgr = tensor_to_bgr(reconstructed)
             panels.append(
                 unwarp_to_original(recon_bgr, orig_bgr, tform, mask_nonzero=False)

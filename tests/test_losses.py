@@ -14,6 +14,7 @@ try:
         build_midface_roi_mask_batch,
         build_mouth_roi_mask_batch,
         build_uniform_laplacian_edges,
+        compute_spectral_expression_weights,
         contact_geometry_loss,
         default_landmark_weights,
         gnm_parameter_prior,
@@ -185,6 +186,27 @@ class TestLossHelpers(unittest.TestCase):
         self.assertGreater(float(loss_y.item()), 0.0)
         loss_y.backward()
         self.assertGreater(float(inv_y.grad[:, [61, 62, 63], 1].abs().sum().item()), 0.0)
+
+    def test_spectral_expression_weights_penalize_high_frequency_modes_more_than_smooth_modes(self) -> None:
+        faces = torch.tensor([[[0, 1, 2], [0, 2, 3], [0, 3, 4], [0, 4, 1]]], dtype=torch.long)
+        src, dst, inv_deg = build_uniform_laplacian_edges(faces, num_vertices=5)
+
+        # Mode 0: smooth global shift; Mode 1: high-frequency center spike; Mode 2: inactive zero mode.
+        basis = torch.zeros((3, 5, 3))
+        basis[0, :, 1] = torch.tensor([1.0, 0.9, 0.9, 0.9, 0.9])
+        basis[1, 0, 2] = 1.0
+        weights = compute_spectral_expression_weights(basis, src, dst, inv_deg, power=1.5)
+        self.assertEqual(tuple(weights.shape), (3,))
+        self.assertTrue(torch.isfinite(weights).all())
+        self.assertLess(float(weights[0].item()), float(weights[1].item()))
+        self.assertAlmostEqual(float(weights[2].item()), 1.0, places=6)
+
+        expr = torch.ones((2, 3), requires_grad=True)
+        ident = torch.zeros((2, 4))
+        rot = torch.zeros((2, 4, 3))
+        loss = gnm_parameter_prior(ident, expr, rot, head_joint=1, expression_dim_weights=weights)
+        loss.backward()
+        self.assertGreater(float(expr.grad[:, 1].abs().mean()), float(expr.grad[:, 0].abs().mean()))
 
 
 if __name__ == '__main__':

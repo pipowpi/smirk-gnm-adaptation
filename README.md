@@ -130,11 +130,11 @@ These metrics are single-image overfit diagnostics verifying renderer and transl
 
 **Side-by-side renders and frozen `SmirkGenerator` reconstructions** (Input, FLAME render, GNM `hockey_mask` render, FLAME reconstruction, GNM reconstruction):
 
-![Phase 1 standalone hockey_mask comparison](docs/results/phase1_hockey_mask/comparison.png)
+<img src="docs/results/phase1_hockey_mask/comparison.png" width="640" alt="Phase 1 standalone hockey_mask comparison" />
 
 **Error heatmap (6x gain)** (FLAME render, GNM render, signed render diff with red = GNM brighter and blue = FLAME brighter, absolute reconstruction diff):
 
-![Phase 1 FLAME vs GNM error heatmap](docs/results/phase1_hockey_mask/diff_heatmap.png)
+<img src="docs/results/phase1_hockey_mask/diff_heatmap.png" width="560" alt="Phase 1 FLAME vs GNM error heatmap" />
 
 ## Phase 2 Stage 1 Milestone (`docs/results/stage1_teacher_celeba_ffhq_20k/`)
 
@@ -160,11 +160,11 @@ On unseen in-the-wild faces, Stage 1 20k matches Phase 1's per-image silhouette 
 
 **Unseen CelebA + FFHQ validation grid (Stage 1 20k, Epoch 15)** (Input, FLAME teacher render, GNM `hockey_mask` render, frozen `SmirkGenerator` reconstruction):
 
-![Phase 2 Stage 1 20k unseen CelebA+FFHQ validation grid](docs/results/stage1_teacher_celeba_ffhq_20k/val_epoch_0015.png)
+<img src="docs/results/stage1_teacher_celeba_ffhq_20k/val_epoch_0015.png" width="520" alt="Phase 2 Stage 1 20k unseen CelebA+FFHQ validation grid" />
 
 **Standalone zero-FLAME `demo_gnm.py` output (Stage 1 20k `best.pt`)** (Input, GNM `hockey_mask` render, frozen `SmirkGenerator` reconstruction):
 
-![Phase 2 Stage 1 20k standalone GNM demo](docs/results/stage1_teacher_celeba_ffhq_20k/demo_test_image1.png)
+<img src="docs/results/stage1_teacher_celeba_ffhq_20k/demo_test_image1.png" width="540" alt="Phase 2 Stage 1 20k standalone GNM demo" />
 
 ## Phase 2 Stage 2 Milestone (`docs/results/stage2_selfsup_feed/`)
 
@@ -192,16 +192,89 @@ Stage 2 cuts unseen FEED outer-lip NME by **48.9%** (`0.0803 -> 0.0410`) and inn
 
 **Unseen FEED validation grid (Stage 2, Epoch 10)** (Input, GNM `hockey_mask` render, frozen `SmirkGenerator` reconstruction):
 
-![Phase 2 Stage 2 unseen FEED validation grid](docs/results/stage2_selfsup_feed/val_epoch_0010.png)
+<img src="docs/results/stage2_selfsup_feed/val_epoch_0010.png" width="440" alt="Phase 2 Stage 2 unseen FEED validation grid" />
 
-**Standalone zero-FLAME `demo_gnm.py` outputs (Stage 2 `best.pt`, `--render_orig`)** showing crisp frown and tight asymmetric wink/smirk geometry:
+**Standalone zero-FLAME `demo_gnm.py` outputs (Stage 2 `best.pt`, `--render_orig`)** showing frown and asymmetric wink/smirk geometry:
 
-![Phase 2 Stage 2 standalone GNM demo test_image1](docs/results/stage2_selfsup_feed/test_image1.png)
+<p>
+  <img src="docs/results/stage2_selfsup_feed/test_image1.png" width="540" alt="Phase 2 Stage 2 standalone GNM demo test_image1" />
+  <img src="docs/results/stage2_selfsup_feed/test_image2.png" width="540" alt="Phase 2 Stage 2 standalone GNM demo test_image2" />
+</p>
 
-![Phase 2 Stage 2 standalone GNM demo test_image2](docs/results/stage2_selfsup_feed/test_image2.png)
+## Final Frozen-Translator Model: `SMIRK-GNM (Full)` (`stage2_contact_w100_lap150_10ep`)
+
+Scaling from `stage2_selfsup_feed`, we resolved three core 3D vision bottlenecks while keeping `SmirkGenerator` frozen and using **zero FLAME in Stage 2 and at inference** (`35.20M` total params vs. `35.04M` for `SMIRK-FLAME`):
+
+1. **Robust Stage 1 (`S1-Robust`):** Mixed `FEED` + `8k CelebA+FFHQ` replay, frozen SMIRK expression backbone, exact $2\times 3$ affine jitter, encoder-input-only forehead occlusion/blur, and shift-invariant brow + nose-mouth scrunch supervision.
+2. **Semantic & Geometric Stage 2 (`SMIRK-GNM (Full)`):** Added frozen Apache-2.0 DINOv2 ViT-S/14 semantic loss (train-only) and canonical 3D **cross-boundary lip/eyelid contact + light surface Laplacian** regularization (`contact_weight=100, laplacian_weight=150`), cutting closed-lip depth shear $|\Delta Z|/s$ by **`5.2×–9.5×`** and mesh Laplacian roughness by **`24%–26%`**.
+3. **Comprehensive Rigor & Benchmarks** (full tables in [`docs/REPORT.md`](docs/REPORT.md) and [`docs/EXPERIMENT_LOG.md`](docs/EXPERIMENT_LOG.md)):
+   - **Frozen-translator parity (`N=300`):** Beats `SMIRK-FLAME` on unseen FEED PSNR (`+0.123 ± 0.069 dB`, `27.17` vs `27.04`), Mouth L1 (`0.04749` vs `0.04873`), and DINOv2 (`0.9479`), and ties PSNR on held-out CelebA+FFHQ (`25.29 dB`, Face L1 `0.04939`) at `3.13 ms/img`.
+   - **8-Subject Unseen FEED (`N=800`):** `+0.097 ± 0.046 dB` PSNR, `-0.00099` Face L1, `-0.00098` Mouth L1, `0.0630` Inner NME (`-19.8%` vs FLAME), `2.54 mm` Procrustes 3D parity.
+   - **Exact SMIRK CVPR'24 Table 2 Fresh 5-Epoch UNet (`N=300`):** Eliminates FLAME-generator bias; beats `SMIRK-FLAME` on Face L1 (`0.04773` vs `0.04888` FEED; `0.06596` vs `0.06753` CelebA), Mouth L1 (`0.05655` / `0.06833`), and PSNR (`+0.085` / `+0.062 dB`).
+   - **Systems & Disentanglement:** `2.5×–2.8×` more expression-invariant identity shape codes than FLAME; faster end-to-end GPU latency (`31.64` vs `33.32 ms` at `B=1`, `2.22×–3.70×` `hockey_mask` blendshape speedup); temporal parity on `dafoe.mp4` (`99 frames`, `Render ΔL1 0.03358` vs `0.03329`); clean `4×4` identity × expression transfer.
+
+**Stage 1 → Stage 2 ablation progression** (compact 4-row preview; [full 8-row figure](docs/results/cv_upgrade/ablation_progression_clay_boxes.png)):
+
+<img src="docs/results/cv_upgrade/ablation_progression_preview.png" width="780" alt="Stage 1 to Stage 2 ablation progression (4-row preview)" />
+
+**Canonical 3D contact + Laplacian cleanup** (compact 4-row preview; [full 8-row figure](docs/results/research_exp/contact_stage2_clay_compare.png)):
+
+<img src="docs/results/research_exp/contact_stage2_clay_preview.png" width="720" alt="Canonical 3D contact and Laplacian clay comparison (4-row preview)" />
+
+**In-the-wild temporal stability (`dafoe.mp4`) and `4×4` expression transfer (`SMIRK-GNM (Full)`):**
+
+<p>
+  <img src="docs/results/research_exp/dafoe_final_compare_keyframes.png" width="540" alt="dafoe.mp4 temporal keyframe comparison" />
+</p>
+<p>
+  <img src="docs/results/research_exp/transfer_final_4x4_clay.png" width="380" alt="4x4 3D clay expression transfer" />
+  <img src="docs/results/research_exp/transfer_final_4x4_recon.png" width="380" alt="4x4 photorealistic neural expression transfer" />
+</p>
+
+## Post-Report Phase 2 Extensions (`exp/option2-adapter-gan-sapiens2`)
+
+To close the remaining frozen-FLAME-translator domain gap without sacrificing 3D geometry, we ran a controlled 3-track study (Tracks A–C) followed by decoupled PatchGAN polish and a native MediaPipe-68 + spectral prior exploration:
+
+1. **Tracks A–C (`ClayAdapter` vs. Joint PatchGAN vs. Meta Sapiens 2 `0.1b`):**
+   - **Track A (`opt2_trackA_clay_adapter_10ep`, 10 ep):** Frozen `SmirkGenerator` + residual `ClayAdapter` (`ch=32`, `11,075` params) + DINOv2 (`val_recon=0.04366`, `val_lm=0.00133`, `val_cnt=7.64e-7`).
+   - **Track B (`opt2_trackB_unfrozen_gen_gan_10ep`, 10 ep):** Joint unfrozen `SmirkGenerator` + PatchGAN (`gan=0.02`) sharpened 2D (`val_recon=0.04136`, `val_sem=0.0276`) but drifted 3D landmarks (`0.00145`) and contact (`3.71e-6`).
+   - **Track C (`opt2_trackC_clay_sapiens2_resumed_9ep`, 9 ep):** Frozen `SmirkGenerator` + `ClayAdapter` + **Meta Sapiens 2 `0.1b` (`sap2=0.15`, offloaded to `cuda:1`)** achieved the best 3D brow (`0.00134`), lip (`0.00049`), scrunch (`0.00123`), and Laplacian (`1.75e-6`) geometry across Tracks A–C (`val_sap2=0.0390`, `val_roisap2=0.2648`).
+2. **Decoupled `SMIRK-GNM (Sapiens 2 + PatchGAN)` (`opt2_trackC_plus_frozen_enc_gan_4ep`, Primary Live-Demo Model):** Resumed from Track C (`opt2_trackC_clay_sapiens2_resumed_9ep/best.pt`) with `--freeze-encoder --unfreeze-generator` and spectral-norm `PatchGANDiscriminator` (`662,977` train-only params, `gan=0.02`, 4 ep), locking Track C's Sapiens 2 3D geometry bit-for-bit (`val_lm=0.00135`, `val_brow=0.00134`) while dropping `val_recon` to `0.04015`:
+
+| Split (`N=300`) | Model | Face L1 ↓ | Mouth L1 ↓ | PSNR (dB) ↑ | SSIM ↑ | Blind AlexNet ↓ | DINOv2 ↑ | GPU ms/img | 3D Parity (mm) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **CelebA+FFHQ Val** | `SMIRK-FLAME` | `0.04994` | `0.05104` | `25.30` | `0.8396` | `0.4066` | `0.9354` | `3.31` | ref |
+| **CelebA+FFHQ Val** | **`SMIRK-GNM (Sapiens 2 + PatchGAN)`** | **`0.04548`** | **`0.04594`** | **`25.60`** | **`0.8476`** | **`0.3552`** | **`0.9615`** | **`3.05`** | `2.37 / 5.37` |
+| **FEED Val** | `SMIRK-FLAME` | `0.03999` | `0.04805` | `27.13` | `0.8632` | `0.3499` | `0.9471` | `3.25` | ref |
+| **FEED Val** | **`SMIRK-GNM (Sapiens 2 + PatchGAN)`** | **`0.03533`** | **`0.04168`** | **`27.77`** | **`0.8770`** | **`0.2976`** | **`0.9754`** | **`3.06`** | `2.51 / 5.71` |
+
+3. **Joint Unfrozen-Generator Negative Diagnostic (`stage2_clean_smirk_spectral_sap2_5ep`):** Unfreezing `SmirkGenerator` jointly with the encoder let `val_cyc` drop via a 2D shortcut while 3D `val_lm` worsened every epoch (`0.00209 → 0.00231`), confirming that 3D geometry and translator adaptation must stay decoupled.
+4. **Graph-Fourier Spectral Prior (`power=0.75`) + Sapiens 2 `0.1b` (`sap2=0.12`) + Native Apache-2.0 MediaPipe-68 Barycentric Regressor:** `stage2_native_mp68_spectral_sap2_5ep` cut `val_brow` >4× (`0.01315 → 0.00318`, `val_sap2=0.0396`) across 5 epochs; decoupled GAN polish (`opt2_native_mp68_frozen_enc_gan_{4ep,sharp_4ep}`) improved brow/open-mouth range, while 100%-zoom OOD inspection caught a subtle closed-lip parting slit from single-pose neutral inner-lip baking—selecting **`SMIRK-GNM (Sapiens 2 + PatchGAN)`** as the primary live-demo model and deferring multi-pose `canonical_face_model.obj` registration to Phase 2.
+5. **Live Multi-Model Demo & MLflow Tracking:** Added `scripts/live_demo.py` (zero-dependency web/CLI side-by-side demo) and `scripts/sync_mlflow.py` (full historical backfill, `experiment_runs.jsonl` ledger sync, and artifact tracking).
+
+**Option 2 visual comparison (`SMIRK-FLAME` vs. `SMIRK-GNM + PatchGAN` vs. `Native MP-68 + PatchGAN-Sharp`) and native MediaPipe-68 barycentric hit verification:**
+
+<p>
+  <img src="docs/results/option2_gan/option2_gan_showcase.png" width="760" alt="Option 2 decoupled PatchGAN showcase comparison (4-row preview)" />
+</p>
+<p>
+  <img src="docs/results/option2_gan/gnm_mediapipe_68_verify.png" width="320" alt="Native Apache-2.0 MediaPipe-68 barycentric landmark verification on neutral GNM" />
+</p>
+
+## Documentation & Tracking
+
+- **Full Technical Report:** [`docs/REPORT.md`](docs/REPORT.md)
+- **Complete Experiment, Table & Figure Registry:** [`docs/EXPERIMENT_LOG.md`](docs/EXPERIMENT_LOG.md)
+- **Structured Engineering Ledger (ADRs, Milestones, Bugs):** [`docs/engineering_log.json`](docs/engineering_log.json)
+- **MLflow Sync & Backfill:** `scripts/sync_mlflow.py` (`--backfill`, `--ledger`, `--eval-json`, `--extra-artifacts-dir`)
 
 ## Releases
 
+- **`exp/option2-adapter-gan-sapiens2`** (Active): Decoupled `ClayAdapter` + spectral-norm `PatchGANDiscriminator` (`SMIRK-GNM + PatchGAN`, `25.60/27.77 dB` PSNR, `0.3552/0.2976` blind AlexNet, `3.05 ms/img`), Graph-Fourier spectral prior, Sapiens 2 cross-GPU perceptual loss, native Apache-2.0 MediaPipe-68 barycentric regressor, and zero-dependency live multi-model web/CLI demo (`scripts/live_demo.py`).
+- **`v0.6.0-contact-laplacian-final`**: Final frozen-translator model `SMIRK-GNM (Full)` (`stage2_contact_w100_lap150_10ep`), SMIRK CVPR'24 Table 2 fresh-UNet benchmark, 8-subject unseen FEED eval (`N=800`), direct 3D mesh quality & multi-view consistency, `dafoe.mp4` temporal evaluation, `4×4` expression transfer, and MLflow backfill.
+- **`v0.5.1-causal-diagnostics`**: Causal architectural ablations (zero-FLAME from scratch, unfrozen generator without GAN, single-image GNM basis ceiling, video jitter, and expression transfer).
+- **`v0.4.2-stage2-robust-semantic`**: Robust affine/occlusion/blur augmentation, nose-mouth scrunch loss, frozen DINOv2 semantic loss, and paired 95% CI evaluation with blind AlexNet.
+- **`v0.4.0-stage2-selfsup-feed`**: First zero-FLAME Stage 2 self-supervised fine-tuning on FEED with CelebA+FFHQ replay.
 - **`v0.3.0-stage1-encoder`**: Completed Phase 2 Stage 1 `GNMEncoder` training pipeline (`train_encoder.py`, `prepare_dataset.py`, `download_celeba.py`, `demo_gnm.py`), config-driven `Makefile` launcher, dataset registry (`configs/datasets.json`) with `manifest_sha256` provenance, centralized `runtime.py`, repo-scoped lightweight CI (`.github/workflows/ci.yml`), structured engineering ledger (`docs/engineering_log.json`), and verified Stage 1 v2 CelebA 5k zero-FLAME demo results.
 - **`v0.2.2`**: Added dual environment specifications (`configs/env_baseline_server.md` for unmodified baseline SMIRK GPU training and inference, and `configs/env_modern_local.md` with `patches/smirk_working_tree.patch` for modern/Mac local development).
 - **`v0.2.1`**: Aligned codebase with unmodified upstream baseline SMIRK for server GPU runs. Removed the Mac-only `patches/smirk_working_tree.patch`, switched defaults to baseline `trained_models/SMIRK_em1.pt`, `assets/FLAME2020/generic_model.pkl`, and `datasets.base_dataset.create_mask` (with local fallbacks), added `--device` GPU rendering support in `fit_single.py`, and made `torch.load` compatible across PyTorch 1.x and 2.x.

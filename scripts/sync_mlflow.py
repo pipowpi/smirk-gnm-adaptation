@@ -88,6 +88,44 @@ HISTORICAL_CLI_RUNS: Dict[str, Dict[str, Any]] = {
         'laplacian_weight': 0.0,
         'epochs': 10,
     },
+    'opt2_trackA_clay_adapter_10ep': {
+        '_base': 'stage2_contact_w100_lap150_10ep',
+        'clay_adapter_channels': 32,
+        'sapiens2_weight': 0.0,
+        'gan_weight': 0.0,
+        'epochs': 10,
+    },
+    'opt2_trackB_unfrozen_gen_gan_10ep': {
+        '_base': 'stage2_contact_w100_lap150_10ep',
+        'unfreeze_generator': True,
+        'sapiens2_weight': 0.0,
+        'gan_weight': 0.02,
+        'epochs': 10,
+    },
+    'opt2_trackC_clay_sapiens2_resumed_9ep': {
+        '_base': 'stage2_contact_w100_lap150_10ep',
+        'clay_adapter_channels': 32,
+        'sapiens2_weight': 0.15,
+        'gan_weight': 0.0,
+        'epochs': 9,
+    },
+    'opt2_trackC_plus_frozen_enc_gan_4ep': {
+        '_base': 'stage2_contact_w100_lap150_10ep',
+        'resume_rel': 'opt2_trackC_clay_sapiens2_resumed_9ep/best.pt',
+        'freeze_encoder': True,
+        'unfreeze_generator': True,
+        'clay_adapter_channels': 32,
+        'gan_weight': 0.02,
+        'epochs': 4,
+    },
+    'stage2_native_mp68_spectral_sap2_5ep': {
+        '_base': 'stage2_contact_w100_lap150_10ep',
+        'clay_adapter_channels': 32,
+        'spectral_prior_power': 0.75,
+        'native_mediapipe_68': True,
+        'sapiens2_weight': 0.12,
+        'epochs': 5,
+    },
 }
 
 # External diagnostic PNGs stored outside Git (synced via --extra-artifacts-dir).
@@ -102,6 +140,26 @@ EXTERNAL_ARTIFACT_RULES: Dict[str, List[str]] = {
     'fig1_pareto_2d_vs_3d.png': ['stage2_contact_w100_lap150_10ep'],
     'fig2_region_nme_and_paired_ci.png': ['stage2_contact_w100_lap150_10ep', 'SMIRK-FLAME'],
     'fig3_latency_and_shape_invariance.png': ['stage2_contact_w100_lap150_10ep', 'SMIRK-FLAME'],
+    'opt2_ABC_clay_recon_gallery.png': [
+        'opt2_trackA_clay_adapter_10ep',
+        'opt2_trackB_unfrozen_gen_gan_10ep',
+        'opt2_trackC_clay_sapiens2_resumed_9ep',
+    ],
+    'trackC_plus_gan_gallery.png': [
+        'opt2_trackC_clay_sapiens2_resumed_9ep',
+        'opt2_trackC_plus_frozen_enc_gan_4ep',
+    ],
+    'gnm_mediapipe_68_verify.png': ['stage2_native_mp68_spectral_sap2_5ep'],
+    'native_mp68_ep1_check.png': ['stage2_native_mp68_spectral_sap2_5ep'],
+    'native_mp68_ep5_check.png': ['stage2_native_mp68_spectral_sap2_5ep'],
+    'native_mp68_gan_gallery.png': [
+        'opt2_native_mp68_frozen_enc_gan_4ep',
+        'opt2_trackC_plus_frozen_enc_gan_4ep',
+    ],
+    'native_mp68_gan_sharp_gallery.png': [
+        'opt2_native_mp68_frozen_enc_gan_sharp_4ep',
+        'opt2_trackC_plus_frozen_enc_gan_4ep',
+    ],
 }
 
 IMAGE_EXTENSIONS = {'.png', '.jpg', '.jpeg'}
@@ -418,14 +476,23 @@ def _collect_historical_runs(repo_root: Path) -> Dict[str, Dict[str, Any]]:
             results_root / 'research_exp' / 'val_contact_w100_lap150_ep10.png',
             results_root / 'research_exp' / 'contact_stage2_clay_compare.png',
             results_root / 'research_exp' / 'contact_stage2_full_appendix.png',
+            results_root / 'research_exp' / 'contact_stage2_clay_preview.png',
             results_root / 'research_exp' / 'dafoe_final_compare_keyframes.png',
             results_root / 'research_exp' / 'transfer_final_4x4_clay.png',
             results_root / 'research_exp' / 'transfer_final_4x4_recon.png',
             results_root / 'research_exp' / 'michael_basis_ceiling.png',
             results_root / 'cv_upgrade' / 'ablation_progression_clay_boxes.png',
             results_root / 'cv_upgrade' / 'ablation_progression_full_appendix.png',
+            results_root / 'cv_upgrade' / 'ablation_progression_preview.png',
             results_root / 'cv_upgrade' / 'ablation_progression_clay_clean.png',
             results_root / 'cv_upgrade' / 'final_comparison_gallery.png',
+        ],
+        'opt2_trackC_plus_frozen_enc_gan_4ep': [
+            results_root / 'option2_gan' / 'option2_gan_showcase.png',
+        ],
+        'stage2_native_mp68_spectral_sap2_5ep': [
+            results_root / 'option2_gan' / 'gnm_mediapipe_68_verify.png',
+            results_root / 'option2_gan' / 'option2_gan_showcase.png',
         ],
     }
     for name, paths in artifact_map.items():

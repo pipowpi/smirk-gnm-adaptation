@@ -54,12 +54,12 @@ DISPLAY_NAMES: Dict[str, str] = {
     'stage2_laplacian_w2000_huber': 'Stage 2 (+Lap. Huber)',
     'stage2_contact_w100_10ep': 'Stage 2 (+Contact)',
     'stage2_contact_w100': 'Stage 2 (+Contact)',
-    'stage2_contact_w100_lap150_10ep': 'SMIRK-GNM (Ours)',
+    'stage2_contact_w100_lap150_10ep': 'SMIRK-GNM (Full)',
     'stage2_dyn_gradbal_10ep': 'S2-DynGradBal',
     'stage2_gnm_gen_adapted_10ep': 'S2-GenAdapt+Dyn',
     'stage2_gnm_gen_adapted_static_10ep': 'SMIRK-GNM (+GenAdapt)',
-    'stage2_hero_no_dinov2_10ep': 'Hero (No DINOv2)',
-    'stage2_hero_seed2_10ep': 'Hero (Seed 2)',
+    'stage2_hero_no_dinov2_10ep': 'SMIRK-GNM (w/o DINOv2)',
+    'stage2_hero_seed2_10ep': 'SMIRK-GNM (Seed 123)',
 }
 
 # Verified Tier 1 Vision-Lead Check 1 & Check 3 measurements (stage2_contact_w100_lap150_10ep, FEED val).
@@ -460,7 +460,7 @@ def plot_fig2_region_and_ci(records: Dict[str, Dict[str, Any]], out_dir: Path) -
         ax_r.set_yticklabels([ml for _, ml, _, _ in metric_specs])
         ax_r.set_ylim(-0.6, len(metric_specs) - 0.1)
         ax_r.set_xlabel('Relative Improvement over SMIRK-FLAME  (%, + favors SMIRK-GNM)')
-        ax_r.set_title('B. Hero Paired Δ vs. SMIRK-FLAME (Mean ± 95% CI, N=300)')
+        ax_r.set_title('B. SMIRK-GNM (Full) Paired Δ vs. SMIRK-FLAME (Mean ± 95% CI, N=300)')
 
     fig.tight_layout()
     paths = _save_fig(fig, out_dir, 'fig2_region_nme_and_paired_ci')
@@ -519,7 +519,7 @@ def plot_fig3_latency_and_invariance(vl_metrics: Dict[str, Any], out_dir: Path) 
     flame_vals = [inv[s]['flame_rel_l2'] for s in subjects]
     gnm_vals = [inv[s]['gnm_rel_l2'] for s in subjects]
     ax_r.bar([i - w / 2 for i in x], flame_vals, width=w, label='SMIRK-FLAME', color='#4D4D4D', edgecolor='black', linewidth=0.5)
-    ax_r.bar([i + w / 2 for i in x], gnm_vals, width=w, label='SMIRK-GNM (Hero)', color=PALETTE['hero'], edgecolor='black', linewidth=0.5)
+    ax_r.bar([i + w / 2 for i in x], gnm_vals, width=w, label='SMIRK-GNM (Full)', color=PALETTE['hero'], edgecolor='black', linewidth=0.5)
     for i, (fv, gv) in enumerate(zip(flame_vals, gnm_vals)):
         ratio = fv / gv if gv > 0 else 0.0
         ax_r.text(i - w / 2, fv + 0.008, f'{fv:.3f}', ha='center', va='bottom', fontsize=8.3)

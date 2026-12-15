@@ -13,6 +13,7 @@ each face's exact 68-point MediaPipe landmarks.
 from __future__ import annotations
 
 import argparse
+import copy
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -24,6 +25,7 @@ from PIL import Image, ImageDraw
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / 'src'))
 
+from smirk_gnm.clay_adapter import ClayAdapter
 from smirk_gnm.constants import SMIRK_IMAGE_SIZE
 from smirk_gnm.dataset import FaceCropDataset, build_gnm_masked_input, mediapipe_to_68
 from smirk_gnm.env import resolve_project_paths
@@ -292,7 +294,7 @@ def main() -> None:
     default_camera = compute_neutral_camera(gnm, gnm_renderer.vertex_ids)
 
     labels: List[str] = []
-    encoders: List[torch.nn.Module] = []
+    candidates: List[Dict[str, Any]] = []
     for idx, ckpt_path in enumerate(args.checkpoints):
         resolved = ckpt_path.resolve()
         ckpt = load_torch_checkpoint(resolved)
@@ -300,7 +302,21 @@ def main() -> None:
         init_cam = ckpt.get('initial_camera', default_camera).to(device)
         enc = GNMEncoder(gnm, init_cam, restrict_facial_dims=restrict).to(device).eval()
         enc.load_state_dict(ckpt.get('encoder_state_dict', ckpt), strict=True)
-        encoders.append(enc)
+
+        cand_gen = generator
+        if generator is not None and 'generator_state_dict' in ckpt:
+            cand_gen = copy.deepcopy(generator).to(device).eval()
+            cand_gen.load_state_dict(ckpt['generator_state_dict'], strict=True)
+            print(f'Loaded fine-tuned SmirkGenerator weights from {resolved}', flush=True)
+
+        cand_adapter: Optional[ClayAdapter] = None
+        if generator is not None and 'clay_adapter_state_dict' in ckpt:
+            ch = int(ckpt.get('clay_adapter_channels', 32))
+            cand_adapter = ClayAdapter(hidden_channels=ch).to(device).eval()
+            cand_adapter.load_state_dict(ckpt['clay_adapter_state_dict'], strict=True)
+            print(f'Loaded ClayAdapter (ch={ch}) from {resolved}', flush=True)
+
+        candidates.append({'encoder': enc, 'generator': cand_gen, 'clay_adapter': cand_adapter})
         if args.labels and idx < len(args.labels):
             labels.append(args.labels[idx])
         else:
@@ -338,8 +354,8 @@ def main() -> None:
                 flame_recon = generator(torch.cat([flame_render, flame_masked], dim=1))
                 row_tiles.append(tensor_to_uint8(flame_recon[0]))
 
-            for enc in encoders:
-                params = enc(img)
+            for cand in candidates:
+                params = cand['encoder'](img)
                 gnm_inputs = {k: v for k, v in params.items() if k != 'camera'}
                 verts, _ = gnm.vertices_and_landmarks(landmark_type, **gnm_inputs)
                 gnm_render = gnm_renderer(verts, params['camera'])['rendered_img']
@@ -347,11 +363,12 @@ def main() -> None:
                 if args.callout_boxes:
                     gnm_clay_tile = annotate_clay_callout_boxes(gnm_clay_tile, lm68_np)
                 row_tiles.append(gnm_clay_tile)
-                if generator is not None:
+                if cand['generator'] is not None:
                     gnm_masked = build_gnm_masked_input(
                         img, lm_px, gnm_render, create_face_hull_mask, masking_module, deterministic_seed=seed
                     )
-                    gnm_recon = generator(torch.cat([gnm_render, gnm_masked], dim=1))
+                    gen_clay = cand['clay_adapter'](gnm_render) if cand['clay_adapter'] is not None else gnm_render
+                    gnm_recon = cand['generator'](torch.cat([gen_clay, gnm_masked], dim=1))
                     row_tiles.append(tensor_to_uint8(gnm_recon[0]))
             gallery_rows.append(row_tiles)
 
