@@ -88,6 +88,23 @@ HISTORICAL_CLI_RUNS: Dict[str, Dict[str, Any]] = {
         'laplacian_weight': 0.0,
         'epochs': 10,
     },
+    'opt2_trackC_plus_frozen_enc_gan_4ep': {
+        '_base': 'stage2_contact_w100_lap40_10ep',
+        'resume_rel': 'stage2_contact_w100_lap40_10ep/best.pt',
+        'freeze_encoder': True,
+        'unfreeze_generator': True,
+        'clay_adapter_channels': 32,
+        'gan_weight': 0.01,
+        'epochs': 4,
+    },
+    'stage2_native_mp68_spectral_sap2_5ep': {
+        '_base': 'stage2_contact_w100_lap150_10ep',
+        'clay_adapter_channels': 32,
+        'spectral_prior_power': 0.75,
+        'native_mediapipe_68': True,
+        'sapiens2_weight': 0.1,
+        'epochs': 5,
+    },
 }
 
 # External diagnostic PNGs stored outside Git (synced via --extra-artifacts-dir).
@@ -428,13 +445,22 @@ def _collect_historical_runs(repo_root: Path) -> Dict[str, Dict[str, Any]]:
         'stage2_contact_w100_lap150_10ep': [
             results_root / 'research_exp' / 'val_contact_w100_lap150_ep10.png',
             results_root / 'research_exp' / 'contact_stage2_clay_compare.png',
+            results_root / 'research_exp' / 'contact_stage2_clay_preview.png',
             results_root / 'research_exp' / 'dafoe_final_compare_keyframes.png',
             results_root / 'research_exp' / 'transfer_final_4x4_clay.png',
             results_root / 'research_exp' / 'transfer_final_4x4_recon.png',
             results_root / 'research_exp' / 'michael_basis_ceiling.png',
             results_root / 'cv_upgrade' / 'ablation_progression_clay_boxes.png',
+            results_root / 'cv_upgrade' / 'ablation_progression_preview.png',
             results_root / 'cv_upgrade' / 'ablation_progression_clay_clean.png',
             results_root / 'cv_upgrade' / 'final_comparison_gallery.png',
+        ],
+        'opt2_trackC_plus_frozen_enc_gan_4ep': [
+            results_root / 'option2_gan' / 'option2_gan_showcase.png',
+        ],
+        'stage2_native_mp68_spectral_sap2_5ep': [
+            results_root / 'option2_gan' / 'gnm_mediapipe_68_verify.png',
+            results_root / 'option2_gan' / 'option2_gan_showcase.png',
         ],
     }
     for name, paths in artifact_map.items():
