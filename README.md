@@ -233,20 +233,24 @@ Scaling from `stage2_selfsup_feed`, we resolved three core 3D vision bottlenecks
 
 ## Post-Report Phase 2 Extensions (`exp/option2-adapter-gan-sapiens2`)
 
-To close the remaining frozen-FLAME-translator domain gap without sacrificing 3D geometry, we built and evaluated four decoupled extensions:
+To close the remaining frozen-FLAME-translator domain gap without sacrificing 3D geometry, we ran a controlled 3-track study (Tracks A–C) followed by decoupled PatchGAN polish and a native MediaPipe-68 + spectral prior exploration:
 
-1. **Decoupled `ClayAdapter` (`ch=32`, `11,075` params) + Spectral-Norm `PatchGANDiscriminator` (`662,977` train-only params) — `SMIRK-GNM + PatchGAN` (`opt2_trackC_plus_frozen_enc_gan_4ep`, Primary Live-Demo Model):** Locks Track C 3D geometry bit-for-bit via `--freeze-encoder --unfreeze-generator` while adapting the translator for 4 epochs.
+1. **Tracks A–C (`ClayAdapter` vs. Joint PatchGAN vs. Meta Sapiens 2 `0.1b`):**
+   - **Track A (`opt2_trackA_clay_adapter_10ep`, 10 ep):** Frozen `SmirkGenerator` + residual `ClayAdapter` (`ch=32`, `11,075` params) + DINOv2 (`val_recon=0.04366`, `val_lm=0.00133`, `val_cnt=7.64e-7`).
+   - **Track B (`opt2_trackB_unfrozen_gen_gan_10ep`, 10 ep):** Joint unfrozen `SmirkGenerator` + PatchGAN (`gan=0.02`) sharpened 2D (`val_recon=0.04136`, `val_sem=0.0276`) but drifted 3D landmarks (`0.00145`) and contact (`3.71e-6`).
+   - **Track C (`opt2_trackC_clay_sapiens2_resumed_9ep`, 9 ep):** Frozen `SmirkGenerator` + `ClayAdapter` + **Meta Sapiens 2 `0.1b` (`sap2=0.15`, offloaded to `cuda:1`)** achieved the best 3D brow (`0.00134`), lip (`0.00049`), scrunch (`0.00123`), and Laplacian (`1.75e-6`) geometry across Tracks A–C (`val_sap2=0.0390`, `val_roisap2=0.2648`).
+2. **Decoupled `SMIRK-GNM (Sapiens 2 + PatchGAN)` (`opt2_trackC_plus_frozen_enc_gan_4ep`, Primary Live-Demo Model):** Resumed from Track C (`opt2_trackC_clay_sapiens2_resumed_9ep/best.pt`) with `--freeze-encoder --unfreeze-generator` and spectral-norm `PatchGANDiscriminator` (`662,977` train-only params, `gan=0.02`, 4 ep), locking Track C's Sapiens 2 3D geometry bit-for-bit (`val_lm=0.00135`, `val_brow=0.00134`) while dropping `val_recon` to `0.04015`:
 
 | Split (`N=300`) | Model | Face L1 ↓ | Mouth L1 ↓ | PSNR (dB) ↑ | SSIM ↑ | Blind AlexNet ↓ | DINOv2 ↑ | GPU ms/img | 3D Parity (mm) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **CelebA+FFHQ Val** | `SMIRK-FLAME` | `0.04994` | `0.05104` | `25.30` | `0.8396` | `0.4066` | `0.9354` | `3.31` | ref |
-| **CelebA+FFHQ Val** | **`SMIRK-GNM + PatchGAN`** | **`0.04548`** | **`0.04594`** | **`25.60`** | **`0.8476`** | **`0.3552`** | **`0.9615`** | **`3.05`** | `2.37 / 5.37` |
+| **CelebA+FFHQ Val** | **`SMIRK-GNM (Sapiens 2 + PatchGAN)`** | **`0.04548`** | **`0.04594`** | **`25.60`** | **`0.8476`** | **`0.3552`** | **`0.9615`** | **`3.05`** | `2.37 / 5.37` |
 | **FEED Val** | `SMIRK-FLAME` | `0.03999` | `0.04805` | `27.13` | `0.8632` | `0.3499` | `0.9471` | `3.25` | ref |
-| **FEED Val** | **`SMIRK-GNM + PatchGAN`** | **`0.03533`** | **`0.04168`** | **`27.77`** | **`0.8770`** | **`0.2976`** | **`0.9754`** | **`3.06`** | `2.51 / 5.71` |
+| **FEED Val** | **`SMIRK-GNM (Sapiens 2 + PatchGAN)`** | **`0.03533`** | **`0.04168`** | **`27.77`** | **`0.8770`** | **`0.2976`** | **`0.9754`** | **`3.06`** | `2.51 / 5.71` |
 
-2. **Joint Unfrozen-Generator Negative Diagnostic (`stage2_clean_smirk_spectral_sap2_5ep`):** Unfreezing `SmirkGenerator` jointly with the encoder let `val_cyc` drop via a 2D shortcut while 3D `val_lm` worsened every epoch (`0.00209 → 0.00231`), confirming that 3D geometry and translator adaptation must stay decoupled.
-3. **Graph-Fourier Spectral Prior (`power=0.75`) + Sapiens 2 `0.1b` (`cuda:1`) + Native Apache-2.0 MediaPipe-68 Barycentric Regressor:** `stage2_native_mp68_spectral_sap2_5ep` cut `val_brow` >4× (`0.01315 → 0.00318`) across 5 epochs; decoupled GAN polish (`opt2_native_mp68_frozen_enc_gan_{4ep,sharp_4ep}`) improved brow/open-mouth range, while 100%-zoom OOD inspection caught a subtle closed-lip parting slit from single-pose neutral inner-lip baking—selecting **`SMIRK-GNM + PatchGAN`** as the primary live-demo model and deferring multi-pose `canonical_face_model.obj` registration to Phase 2.
-4. **Live Multi-Model Demo & MLflow Tracking:** Added `scripts/live_demo.py` (zero-dependency web/CLI side-by-side demo) and `scripts/sync_mlflow.py` (full historical backfill, `experiment_runs.jsonl` ledger sync, and artifact tracking).
+3. **Joint Unfrozen-Generator Negative Diagnostic (`stage2_clean_smirk_spectral_sap2_5ep`):** Unfreezing `SmirkGenerator` jointly with the encoder let `val_cyc` drop via a 2D shortcut while 3D `val_lm` worsened every epoch (`0.00209 → 0.00231`), confirming that 3D geometry and translator adaptation must stay decoupled.
+4. **Graph-Fourier Spectral Prior (`power=0.75`) + Sapiens 2 `0.1b` (`sap2=0.12`) + Native Apache-2.0 MediaPipe-68 Barycentric Regressor:** `stage2_native_mp68_spectral_sap2_5ep` cut `val_brow` >4× (`0.01315 → 0.00318`, `val_sap2=0.0396`) across 5 epochs; decoupled GAN polish (`opt2_native_mp68_frozen_enc_gan_{4ep,sharp_4ep}`) improved brow/open-mouth range, while 100%-zoom OOD inspection caught a subtle closed-lip parting slit from single-pose neutral inner-lip baking—selecting **`SMIRK-GNM (Sapiens 2 + PatchGAN)`** as the primary live-demo model and deferring multi-pose `canonical_face_model.obj` registration to Phase 2.
+5. **Live Multi-Model Demo & MLflow Tracking:** Added `scripts/live_demo.py` (zero-dependency web/CLI side-by-side demo) and `scripts/sync_mlflow.py` (full historical backfill, `experiment_runs.jsonl` ledger sync, and artifact tracking).
 
 **Option 2 visual comparison (`SMIRK-FLAME` vs. `SMIRK-GNM + PatchGAN` vs. `Native MP-68 + PatchGAN-Sharp`) and native MediaPipe-68 barycentric hit verification:**
 
